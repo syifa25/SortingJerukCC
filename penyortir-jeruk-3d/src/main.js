@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import './style.css';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -8,17 +10,39 @@ const GRADE_COLOR = { unripe: 0x69a95b, half_ripe: 0xe4c94f, ripe: 0xf28a32 };
 const GRADE_HEX   = { unripe: '#69a95b', half_ripe: '#e4c94f', ripe: '#f28a32' };
 const BIN_Z       = { unripe: -3.6, half_ripe: 0, ripe: 3.6 };
 
-// Sensor line x-position on conveyor
-const SENSOR_X = 0.2;
+// Belt
+const BELT_X0       = -7.0;   // belt start
+const BELT_X1       =  3.0;   // belt end / lane start
+const BELT_START_X  = -6.5;   // where oranges land from the hopper
+const BELT_SPEED    = 3.0;
+const LANE_SPEED    = 3.0;
+const SENSOR_X      = 0.2;
 
-// Conveyor x-range
-const BELT_START_X = -6.5;
-const BELT_END_X   =  6.5;
+// Heights
+const SURF_Y   = 0.77;                    // top of belt / lanes
+const ORANGE_R = 0.36;                    // fruit radius (xz)
+const ORANGE_Y = SURF_Y + ORANGE_R * 0.91; // centre height when resting on a surface
+
+// Diverter gate (two side-hinged flaps)
+const GATE_X        = 3.15;
+const FLAP_LEN      = 1.9;
+const FLAP_HINGE_Z  = 1.1;
+const FLAP_ANGLE    = 0.66;   // ≈ 38°
+const GATE_REQUEST_X = 2.0;   // orange asks for the gate here (once classified)
+const HOLD_X         = 2.75;  // orange waits here until gate is ready
+const MIN_GAP        = 0.95;  // minimum spacing between oranges on the belt
+
+// Lanes + bins
+const LANE_START_X = 5.0;
+const LANE_W       = 1.5;
+const BIN_CX       = 9.85;
+const BIN_FLOOR    = -0.5;
+const GRAVITY      = 18;
 
 // ─── State ────────────────────────────────────────────────────────────────────
 
 let running = false, paused = false, speed = 1, spawnInterval = 1.5;
-let lastSpawnTime = 0, totalProcessed = 0, pendingFromImage = null;
+let spawnTimer = 0, totalProcessed = 0, pendingFromImage = null;
 
 const counts = { unripe: 0, half_ripe: 0, ripe: 0 };
 const latency = {
@@ -34,13 +58,32 @@ let workerUrl = localStorage.getItem('workerUrl') || '';
 let scene, camera, renderer, clock;
 let activeOranges = [];
 
+// Shared resources (created once, never disposed per-orange)
+let fruitGeo, stemGeo, leafGeo, ringGeo, stemMat, leafMat, peelBump;
+
+// Scene objects we animate
+let scannerGlowMesh = null;
+let scannerCurtain  = null;
+let scannerPulseT   = 0;
+const scanFlash     = { t: 0, color: 0x00ff88 };
+const beltMarkers   = [];
+const BELT_PERIOD   = 9.6;
+const labels        = [];
+const lanes         = {};   // grade → { curve, length }
+const bins          = {};   // grade → { cx, z, next, items, label }
+
+// Diverter gate
+let flapPos = null;  // hinged on +z side, pushes oranges toward -z  (unripe)
+let flapNeg = null;  // hinged on -z side, pushes oranges toward +z  (ripe)
+let gateOwner = null;
+
 // ─── Camera orbit state ───────────────────────────────────────────────────────
 
 const orbit = {
-  theta: 0.42,   // horizontal angle (radians)
-  phi:   0.42,   // vertical angle
-  radius: 15,
-  target: new THREE.Vector3(1, 0.8, 0),
+  theta: 0.3,
+  phi:   0.95,
+  radius: 18,
+  target: new THREE.Vector3(2.6, 0.4, 0),
   dragging: false,
   lastX: 0, lastY: 0,
 };
@@ -72,7 +115,7 @@ function initCameraControls(el) {
   });
   el.addEventListener('wheel', e => {
     e.preventDefault();
-    orbit.radius = Math.max(5, Math.min(28, orbit.radius + e.deltaY * 0.02));
+    orbit.radius = Math.max(5, Math.min(34, orbit.radius + e.deltaY * 0.02));
     applyOrbit();
   }, { passive: false });
 
@@ -106,7 +149,7 @@ function initCameraControls(el) {
         e.touches[0].clientX - e.touches[1].clientX,
         e.touches[0].clientY - e.touches[1].clientY
       );
-      orbit.radius = Math.max(5, Math.min(28, orbit.radius - (dist - lastTouchDist) * 0.05));
+      orbit.radius = Math.max(5, Math.min(34, orbit.radius - (dist - lastTouchDist) * 0.05));
       lastTouchDist = dist;
       applyOrbit();
     }
@@ -138,23 +181,34 @@ function rgbToHue(r, g, b) {
 function classifyLocal(r, g, b) {
   const hue = rgbToHue(r, g, b);
   let grade;
-  if (hue < 0)                    grade = 'ripe';
+  if (hue < 0)                      grade = 'ripe';
   else if (hue >= 80 && hue <= 150) grade = 'unripe';
-  else if (hue >= 40 && hue < 80)  grade = 'half_ripe';
-  else if (hue >= 10 && hue < 40)  grade = 'ripe';
+  else if (hue >= 40 && hue < 80)   grade = 'half_ripe';
+  else if (hue >= 10 && hue < 40)   grade = 'ripe';
   else                              grade = 'unripe';
   return { grade, hue: Math.round(hue * 10) / 10, r, g, b };
 }
 
-async function classifyCloud(r, g, b) {
-  const url = workerUrl.replace(/\/$/, '') + '/classify';
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ r, g, b }),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+// POST helper with timeout so a hung worker can never block the belt forever
+async function postJson(url, body, timeoutMs = 4000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function classifyCloud(r, g, b) {
+  return postJson(workerUrl.replace(/\/$/, '') + '/classify', { r, g, b });
 }
 
 async function classifyOrange(r, g, b) {
@@ -180,16 +234,9 @@ async function classifyOrange(r, g, b) {
   return { ...result, mode, latencyMs };
 }
 
-async function classifyImageCloud(r, g, b) {
-  // Worker /classify-image now accepts {r,g,b} — extraction happens client-side
-  const url = workerUrl.replace(/\/$/, '') + '/classify-image';
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ r, g, b }),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+function classifyImageCloud(r, g, b) {
+  // Worker /classify-image accepts {r,g,b} — extraction happens client-side
+  return postJson(workerUrl.replace(/\/$/, '') + '/classify-image', { r, g, b });
 }
 
 // ─── Latency tracking ─────────────────────────────────────────────────────────
@@ -222,7 +269,6 @@ function updateLatencyUI() {
 // ─── Random orange generator ───────────────────────────────────────────────────
 
 function randomOrangeRGB() {
-  // Pick a random grade with equal probability, then sample a realistic RGB
   const roll = Math.random();
   if (roll < 0.33) {
     // Unripe – green: hue ~90-140
@@ -255,31 +301,21 @@ function hsvToRgb(h, s, v) {
   };
 }
 
+// NOTE: values are sRGB (0-255). Telling three.js so is what stops the fruit
+// looking washed-out / cream — `new THREE.Color(r, g, b)` assumes *linear*.
 function rgbToThreeColor(r, g, b) {
-  return new THREE.Color(r / 255, g / 255, b / 255);
+  return new THREE.Color().setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace);
 }
 
 // ─── Three.js scene ───────────────────────────────────────────────────────────
 
-// Animated scanner uniforms
-let scannerGlowMesh = null;
-let scannerPulseT = 0;
-
-// Diverter arm — rotates on Y axis to push oranges into the right lane
-let diverterArm = null;
-let diverterTarget = 0;   // target rotation.z in radians
-let diverterCurrent = 0;
-
 function initThree() {
   scene = new THREE.Scene();
   scene.background = new THREE.Color(0x0e1c17);
-  scene.fog = new THREE.FogExp2(0x0e1c17, 0.045);
+  scene.fog = new THREE.FogExp2(0x0e1c17, 0.028);
 
   const sceneEl = $('scene');
-  camera = new THREE.PerspectiveCamera(42, sceneEl.clientWidth / sceneEl.clientHeight, 0.1, 100);
-  // Lower, closer, more cinematic — looking across the belt, not down at it
-  camera.position.set(2, 5.5, 13);
-  camera.lookAt(1, 0.8, 0);
+  camera = new THREE.PerspectiveCamera(40, sceneEl.clientWidth / sceneEl.clientHeight, 0.1, 120);
 
   renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -288,47 +324,47 @@ function initThree() {
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.4;
+  renderer.toneMappingExposure = 1.0;   // was 1.4 — that was blowing the fruit out
   sceneEl.appendChild(renderer.domElement);
 
   clock = new THREE.Clock();
 
+  // ── Image-based lighting: gives metal + fruit believable reflections ──
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+  scene.environmentIntensity = 0.45;
+  pmrem.dispose();
+
   // ── Lighting ──
-  // Warm key from upper-front-right
-  const keyLight = new THREE.DirectionalLight(0xfff4e0, 4.0);
-  keyLight.position.set(6, 12, 8);
+  const keyLight = new THREE.DirectionalLight(0xfff1dc, 2.6);
+  keyLight.position.set(6, 12, 9);
+  keyLight.target.position.set(2.5, 0, 0);
+  scene.add(keyLight.target);
   keyLight.castShadow = true;
   keyLight.shadow.mapSize.set(2048, 2048);
   keyLight.shadow.camera.near = 1;
   keyLight.shadow.camera.far = 40;
-  keyLight.shadow.camera.left = -14;
-  keyLight.shadow.camera.right = 14;
+  keyLight.shadow.camera.left = -16;
+  keyLight.shadow.camera.right = 16;
   keyLight.shadow.camera.top = 10;
   keyLight.shadow.camera.bottom = -10;
-  keyLight.shadow.bias = -0.001;
+  keyLight.shadow.bias = -0.0008;
+  keyLight.shadow.normalBias = 0.03;
   scene.add(keyLight);
 
-  // Cool fill from left
-  const fillLight = new THREE.DirectionalLight(0x9fd4c8, 1.2);
+  const fillLight = new THREE.DirectionalLight(0x9fd4c8, 0.7);
   fillLight.position.set(-8, 4, 2);
   scene.add(fillLight);
 
-  // Soft ambient
-  scene.add(new THREE.HemisphereLight(0xb8d4c0, 0x1a2e22, 1.5));
+  scene.add(new THREE.HemisphereLight(0xb8d4c0, 0x1a2e22, 0.45));
 
-  // Green rim accent behind belt
-  const rimLight = new THREE.PointLight(0x4dff88, 20, 14);
+  const rimLight = new THREE.PointLight(0x4dff88, 14, 16);
   rimLight.position.set(-8, 3, -3);
   scene.add(rimLight);
 
-  // Orange warm accent near bins
-  const binLight = new THREE.PointLight(0xff8c30, 18, 12);
-  binLight.position.set(9, 4, 0);
-  scene.add(binLight);
-
-  // ── Floor with grid ──
+  // ── Floor + grid ──
   const floor = new THREE.Mesh(
-    new THREE.PlaneGeometry(60, 60),
+    new THREE.PlaneGeometry(80, 80),
     new THREE.MeshStandardMaterial({ color: 0x111e18, roughness: 0.95, metalness: 0.0 })
   );
   floor.rotation.x = -Math.PI / 2;
@@ -336,11 +372,11 @@ function initThree() {
   floor.receiveShadow = true;
   scene.add(floor);
 
-  // Grid overlay
-  const grid = new THREE.GridHelper(60, 60, 0x1e3028, 0x1a2920);
+  const grid = new THREE.GridHelper(80, 80, 0x1e3028, 0x1a2920);
   grid.position.y = -0.50;
   scene.add(grid);
 
+  initShared();
   buildScene();
   initCameraControls(sceneEl);
   applyOrbit();
@@ -348,443 +384,678 @@ function initThree() {
   animate();
 }
 
-function mat(color, roughness = 0.65, metalness = 0) {
-  return new THREE.MeshStandardMaterial({ color, roughness, metalness });
+// ── Shared geometry / textures for the fruit ──────────────────────────────────
+
+function makePeelTexture() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#8a8a8a';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 2200; i++) {
+    const x = Math.random() * 256, y = Math.random() * 256;
+    const r = 0.8 + Math.random() * 1.6;
+    const v = 60 + Math.floor(Math.random() * 50);
+    ctx.fillStyle = `rgb(${v},${v},${v})`;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(3, 2);
+  return t;
 }
 
-function box(w, h, d, color, x, y, z, parent = scene, metalness = 0, roughness = 0.55) {
+function initShared() {
+  fruitGeo = new THREE.SphereGeometry(ORANGE_R, 32, 24);
+  stemGeo  = new THREE.CylinderGeometry(0.035, 0.045, 0.12, 8);
+  leafGeo  = new THREE.SphereGeometry(0.12, 12, 8);
+  ringGeo  = new THREE.TorusGeometry(0.52, 0.024, 8, 56);
+  stemMat  = new THREE.MeshStandardMaterial({ color: 0x476c36, roughness: 0.7 });
+  leafMat  = new THREE.MeshStandardMaterial({ color: 0x4d8b48, roughness: 0.6 });
+  peelBump = makePeelTexture();
+}
+
+// ── Builders ──────────────────────────────────────────────────────────────────
+
+const matCache = new Map();
+function mat(color, roughness = 0.65, metalness = 0) {
+  const k = `${color}|${roughness}|${metalness}`;
+  if (!matCache.has(k)) matCache.set(k, new THREE.MeshStandardMaterial({ color, roughness, metalness }));
+  return matCache.get(k);
+}
+
+function box(w, h, d, color, x, y, z, parent = scene, metalness = 0, roughness = 0.55, cast = true) {
   const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat(color, roughness, metalness));
   m.position.set(x, y, z);
-  m.castShadow = true;
+  m.castShadow = cast;
   m.receiveShadow = true;
   parent.add(m);
   return m;
 }
 
+function drawLabel(canvas, text, color) {
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height, r = 20;
+  const hex = '#' + color.toString(16).padStart(6, '0');
+  ctx.clearRect(0, 0, W, H);
+  ctx.beginPath();
+  ctx.moveTo(r, 2); ctx.lineTo(W - r, 2);
+  ctx.quadraticCurveTo(W - 2, 2, W - 2, r);
+  ctx.lineTo(W - 2, H - r);
+  ctx.quadraticCurveTo(W - 2, H - 2, W - r, H - 2);
+  ctx.lineTo(r, H - 2);
+  ctx.quadraticCurveTo(2, H - 2, 2, H - r);
+  ctx.lineTo(2, r);
+  ctx.quadraticCurveTo(2, 2, r, 2);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(8,16,13,0.78)';
+  ctx.fill();
+  ctx.strokeStyle = hex + '99';
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.fillStyle = hex;
+  ctx.font = 'bold 40px Arial';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, W / 2, H / 2 + 2);
+}
+
+// Billboard label. Returns a mesh; call setLabelText(mesh, '...') to change it.
+function addLabel(text, x, y, z, color, planeW = 3.2, planeH = 0.6) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512; canvas.height = 96;
+  drawLabel(canvas, text, color);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const mesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(planeW, planeH),
+    new THREE.MeshBasicMaterial({
+      map: tex, transparent: true, side: THREE.DoubleSide,
+      depthWrite: false, toneMapped: false, fog: false,
+    })
+  );
+  mesh.position.set(x, y, z);
+  mesh.userData = { canvas, tex, color };
+  scene.add(mesh);
+  labels.push(mesh);
+  return mesh;
+}
+
+function setLabelText(mesh, text) {
+  drawLabel(mesh.userData.canvas, text, mesh.userData.color);
+  mesh.userData.tex.needsUpdate = true;
+}
+
 function buildScene() {
-  // ════════════════════════════════════════════
-  //  MAIN CONVEYOR BELT  (x: -6.5 → +3.5, z: 0)
-  // ════════════════════════════════════════════
-  const BELT_Y = 0.55;
-  const BELT_H = 0.30;
+  buildBelt();
+  buildHopper();
+  buildScanner();
+  buildApron();
+  buildGate();
+  for (const grade of ['unripe', 'half_ripe', 'ripe']) buildLane(grade);
+  for (const grade of ['unripe', 'half_ripe', 'ripe']) buildBin(grade);
+  addLabel('PENGALIH', GATE_X + 1.0, 2.35, 0, 0xe4a94f, 2.2, 0.5);
+}
 
-  // Structural body
-  box(10.2, BELT_H, 2.4, 0x1e2e28, -1.5, BELT_Y, 0, scene, 0.3, 0.6);
-  // Dark rubber surface
-  box(9.9, 0.07, 2.1, 0x0d1512, -1.5, BELT_Y + BELT_H / 2 + 0.035, 0);
-  // Belt lane markings (subtle lighter stripes)
-  for (let x = BELT_START_X + 1; x < BELT_END_X - 2; x += 1.8) {
-    box(0.04, 0.02, 2.0, 0x2a3e34, x, BELT_Y + BELT_H / 2 + 0.07, 0);
+// ── Main belt ─────────────────────────────────────────────────────────────────
+
+function buildBelt() {
+  const BELT_Y = 0.55, BELT_H = 0.30;
+  const len = BELT_X1 - BELT_X0;
+  const cx  = (BELT_X0 + BELT_X1) / 2;
+
+  // Frame + rubber surface (top of rubber = SURF_Y)
+  box(len, BELT_H, 2.4, 0x1e2e28, cx, BELT_Y, 0, scene, 0.3, 0.6);
+  box(len - 0.1, 0.07, 2.1, 0x0d1512, cx, BELT_Y + BELT_H / 2 + 0.035, 0, scene, 0.1, 0.85);
+
+  // Moving cleats so the belt visibly runs
+  for (let i = 0; i < 6; i++) {
+    const m = box(0.07, 0.02, 2.0, 0x2f473b, BELT_X0 + 0.4 + i * 1.6, SURF_Y + 0.012, 0, scene, 0, 0.8, false);
+    beltMarkers.push(m);
   }
 
-  // Rollers
-  for (let x = BELT_START_X + 0.3; x <= 3.2; x += 0.52) {
-    const roller = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.10, 0.10, 2.22, 14),
-      mat(0x5a7068, 0.5, 0.65)
-    );
-    roller.rotation.x = Math.PI / 2;
-    roller.position.set(x, BELT_Y, 0);
-    roller.castShadow = true;
-    scene.add(roller);
-  }
+  // Head drum at the feed end
+  const drum = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.2, 0.2, 2.3, 20),
+    mat(0x6d8379, 0.4, 0.7)
+  );
+  drum.rotation.x = Math.PI / 2;
+  drum.position.set(BELT_X0, BELT_Y, 0);
+  drum.castShadow = true;
+  scene.add(drum);
 
-  // Side guard rails (taller, more visible)
+  // Side rails
   for (const z of [-1.22, 1.22]) {
-    box(10.2, 0.45, 0.14, 0x4a6358, -1.5, BELT_Y + 0.22, z, scene, 0.4, 0.5);
+    box(len, 0.45, 0.14, 0x4a6358, cx, BELT_Y + 0.22, z, scene, 0.4, 0.5);
   }
 
-  // Support legs
-  for (const x of [-5.5, -3.0, -0.5, 2.0]) {
+  // Legs reaching the floor, with foot plates and cross braces
+  for (const x of [-6.2, -3.5, -0.8, 1.9]) {
     for (const z of [-0.9, 0.9]) {
-      box(0.18, 0.72, 0.18, 0x3a5248, x, BELT_Y - BELT_H / 2 - 0.36, z, scene, 0.5);
+      box(0.18, 0.9, 0.18, 0x3a5248, x, -0.05, z, scene, 0.5);
+      box(0.36, 0.04, 0.36, 0x2a3d34, x, -0.48, z, scene, 0.4);
     }
+    box(0.12, 0.10, 1.8, 0x334840, x, 0.2, 0, scene, 0.4);
   }
-  // Leg cross-braces
-  for (const x of [-5.5, -3.0, -0.5, 2.0]) {
-    box(0.14, 0.10, 2.0, 0x334840, x, BELT_Y - BELT_H / 2 - 0.1, 0, scene, 0.4);
-  }
+}
 
-  // ════════════════════════════════════════════
-  //  SCANNER ARCH  (at x = SENSOR_X)
-  // ════════════════════════════════════════════
+// ── Feed hopper ───────────────────────────────────────────────────────────────
+
+function buildHopper() {
+  const funnel = new THREE.Mesh(
+    new THREE.CylinderGeometry(1.3, 0.65, 1.1, 4, 1, true),
+    new THREE.MeshStandardMaterial({
+      color: 0x5f8374, roughness: 0.4, metalness: 0.6, side: THREE.DoubleSide,
+    })
+  );
+  funnel.rotation.y = Math.PI / 4;
+  funnel.position.set(BELT_START_X, 2.2, 0);
+  funnel.castShadow = true;
+  scene.add(funnel);
+
+  for (const z of [-1.38, 1.38]) {
+    box(0.14, 2.9, 0.14, 0x3a5248, BELT_START_X, 0.95, z, scene, 0.5);   // post
+    box(0.12, 0.12, 0.8, 0x3a5248, BELT_START_X, 2.15, z * 0.75, scene, 0.5); // arm
+  }
+  addLabel('INPUT', BELT_START_X, 3.35, 0, 0x7ed4a0, 2.2, 0.5);
+}
+
+// ── Scanner arch ──────────────────────────────────────────────────────────────
+
+function buildScanner() {
+  const BELT_Y = 0.55;
   const archH = 1.8, archW = 0.22;
   const archMat = mat(0x6fa898, 0.4, 0.6);
 
-  const leftPost = new THREE.Mesh(new THREE.BoxGeometry(archW, archH, archW), archMat);
-  leftPost.position.set(SENSOR_X, BELT_Y + archH / 2, -1.22);
-  leftPost.castShadow = true;
-  scene.add(leftPost);
-
-  const rightPost = new THREE.Mesh(new THREE.BoxGeometry(archW, archH, archW), archMat);
-  rightPost.position.set(SENSOR_X, BELT_Y + archH / 2, 1.22);
-  rightPost.castShadow = true;
-  scene.add(rightPost);
-
-  const crossbar = new THREE.Mesh(new THREE.BoxGeometry(archW, archW, 2.6), archMat);
+  for (const z of [-1.38, 1.38]) {
+    const post = new THREE.Mesh(new THREE.BoxGeometry(archW, archH, archW), archMat);
+    post.position.set(SENSOR_X, BELT_Y + archH / 2, z);
+    post.castShadow = true;
+    scene.add(post);
+  }
+  const crossbar = new THREE.Mesh(new THREE.BoxGeometry(archW, archW, 3.0), archMat);
   crossbar.position.set(SENSOR_X, BELT_Y + archH + archW / 2, 0);
   crossbar.castShadow = true;
   scene.add(crossbar);
 
-  // Glowing sensor bar underneath crossbar
-  const glowMat = new THREE.MeshBasicMaterial({ color: 0x00ff88 });
-  scannerGlowMesh = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.06, 2.1), glowMat);
-  scannerGlowMesh.position.set(SENSOR_X, BELT_Y + archH - 0.04, 0);
+  // Sensor head hanging from the crossbar
+  box(0.42, 0.22, 1.0, 0x24362e, SENSOR_X, BELT_Y + archH - 0.08, 0, scene, 0.5, 0.4);
+
+  // Glowing emitter strip
+  scannerGlowMesh = new THREE.Mesh(
+    new THREE.BoxGeometry(0.08, 0.05, 1.9),
+    new THREE.MeshBasicMaterial({ color: 0x00ff88, toneMapped: false })
+  );
+  scannerGlowMesh.position.set(SENSOR_X, BELT_Y + archH - 0.21, 0);
   scene.add(scannerGlowMesh);
 
-  // Sensor point-light for glow effect
+  // Faint scan curtain between the posts
+  scannerCurtain = new THREE.Mesh(
+    new THREE.PlaneGeometry(2.1, 1.3),
+    new THREE.MeshBasicMaterial({
+      color: 0x00ff88, transparent: true, opacity: 0.06,
+      blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+      depthWrite: false, toneMapped: false,
+    })
+  );
+  scannerCurtain.rotation.y = Math.PI / 2;
+  scannerCurtain.position.set(SENSOR_X, SURF_Y + 0.7, 0);
+  scene.add(scannerCurtain);
+
   const sensorLight = new THREE.PointLight(0x00ff88, 0, 5);
-  sensorLight.position.set(SENSOR_X, BELT_Y + archH, 0);
+  sensorLight.position.set(SENSOR_X, BELT_Y + archH - 0.3, 0);
   scene.add(sensorLight);
   scannerGlowMesh.userData.light = sensorLight;
 
-  // ── Camera-facing labels ──
-  addLabel('INPUT', -5.2, BELT_Y + archH + 0.6, 0, 0x7ed4a0, 2.4, 0.5);
-  addLabel('RGB SENSOR', SENSOR_X, BELT_Y + archH + 1.0, 0, 0x00ff88, 2.8, 0.5);
+  addLabel('RGB SENSOR', SENSOR_X, BELT_Y + archH + 0.95, 0, 0x00ff88, 2.8, 0.55);
+}
 
-  // ════════════════════════════════════════════
-  //  SORTING TABLE  (x: 3.5 → 9.5, z: -4 → +4)
-  //  One wide platform the belt feeds into
-  // ════════════════════════════════════════════
-  const TABLE_X = 6.5;
-  const TABLE_W = 6.2;
-  const TABLE_D = 9.6;
-  const TABLE_Y = BELT_Y - 0.08; // slightly lower than belt
+// ── Apron: widens from the belt into the three lanes ──────────────────────────
 
-  // Table top surface
-  box(TABLE_W, 0.22, TABLE_D, 0x1a2d24, TABLE_X, TABLE_Y, 0, scene, 0.3, 0.7);
-  // Table edge highlight
-  box(TABLE_W, 0.06, TABLE_D + 0.1, 0x3a5c4a, TABLE_X, TABLE_Y + 0.14, 0, scene, 0.2, 0.4);
+function buildApron() {
+  const shape = new THREE.Shape();
+  shape.moveTo(BELT_X1, -1.25);
+  shape.lineTo(5.4, -2.5);
+  shape.lineTo(5.4,  2.5);
+  shape.lineTo(BELT_X1,  1.25);
+  shape.closePath();
 
-  // Table legs
-  for (const x of [TABLE_X - TABLE_W / 2 + 0.3, TABLE_X + TABLE_W / 2 - 0.3]) {
-    for (const z of [-TABLE_D / 2 + 0.4, 0, TABLE_D / 2 - 0.4]) {
-      box(0.2, 0.75, 0.2, 0x2e4438, x, TABLE_Y - 0.49, z, scene, 0.5);
+  const apron = new THREE.Mesh(
+    new THREE.ExtrudeGeometry(shape, { depth: 0.14, bevelEnabled: false }),
+    mat(0x0d1512, 0.85, 0.1)
+  );
+  apron.rotation.x = -Math.PI / 2;
+  apron.position.y = SURF_Y - 0.14 - 0.004;
+  apron.castShadow = true;
+  apron.receiveShadow = true;
+  scene.add(apron);
+
+  // Slanted edge rails
+  const dx = 5.4 - BELT_X1, dz = 1.25;
+  const len = Math.hypot(dx, dz);
+  for (const s of [-1, 1]) {
+    const r = box(len, 0.2, 0.1, 0x4a6358, (BELT_X1 + 5.4) / 2, SURF_Y + 0.1, s * (1.25 + 2.5) / 2, scene, 0.4, 0.5);
+    r.rotation.y = Math.atan2(-s * dz, dx);
+  }
+
+  // Supports
+  for (const [x, z] of [[3.5, -0.95], [3.5, 0.95], [5.0, -1.9], [5.0, 1.9]]) {
+    box(0.18, SURF_Y - 0.15 - BIN_FLOOR, 0.18, 0x3a5248, x, (SURF_Y - 0.15 + BIN_FLOOR) / 2, z, scene, 0.5);
+  }
+}
+
+// ── Diverter gate: two side-hinged flaps ──────────────────────────────────────
+// Idle: both lie flush with the sides, oranges go straight (half-ripe).
+// To send an orange to -z, the +z flap swings across and deflects it (and vice versa).
+
+function buildFlap(side) {
+  const g = new THREE.Group();
+  g.position.set(GATE_X, 0, side * FLAP_HINGE_Z);
+  scene.add(g);
+
+  // Hinge post
+  const post = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.13, 0.78, 18), mat(0x8ba594, 0.3, 0.7));
+  post.position.y = SURF_Y + 0.39;
+  post.castShadow = true;
+  g.add(post);
+
+  // Arm
+  box(FLAP_LEN, 0.46, 0.09, 0xe4a94f, FLAP_LEN / 2 - 0.05, ORANGE_Y, 0, g, 0.5, 0.4);
+  // Rubber bumper on the face that touches the fruit
+  box(FLAP_LEN - 0.25, 0.32, 0.03, 0x24312b, FLAP_LEN / 2 + 0.05, ORANGE_Y, -side * 0.06, g, 0, 0.9, false);
+
+  // Actuator housing + status lamp
+  box(0.36, 0.22, 0.36, 0x30463c, 0, SURF_Y + 0.89, 0, g, 0.5, 0.4);
+  const lamp = new THREE.Mesh(
+    new THREE.SphereGeometry(0.06, 10, 10),
+    new THREE.MeshBasicMaterial({ color: 0xffb23f, toneMapped: false })
+  );
+  lamp.position.y = SURF_Y + 1.06;
+  g.add(lamp);
+
+  return { group: g, target: 0 };
+}
+
+function buildGate() {
+  flapPos = buildFlap(+1);
+  flapNeg = buildFlap(-1);
+}
+
+const gateReady = () =>
+  Math.abs(flapPos.group.rotation.y - flapPos.target) < 0.05 &&
+  Math.abs(flapNeg.group.rotation.y - flapNeg.target) < 0.05;
+
+function claimGate(o) {
+  gateOwner = o;
+  flapPos.target = o.grade === 'unripe' ?  FLAP_ANGLE : 0;
+  flapNeg.target = o.grade === 'ripe'   ? -FLAP_ANGLE : 0;
+}
+
+function releaseGate() {
+  gateOwner = null;
+  flapPos.target = 0;
+  flapNeg.target = 0;
+}
+
+// ── Lanes: smooth curved roller chutes fanning out from the apron ─────────────
+
+const LANE_XS    = [3.0, 3.8, 4.6, 5.4, 6.2, 7.0, 8.9];
+const LANE_FRACS = [0,   0,   0.16, 0.44, 0.78, 1,  1];
+
+function buildLane(grade) {
+  const L = BIN_Z[grade];
+  const curve = new THREE.CatmullRomCurve3(
+    LANE_XS.map((x, i) => new THREE.Vector3(x, 0, L * LANE_FRACS[i])),
+    false, 'centripetal'
+  );
+  lanes[grade] = { curve, length: curve.getLength() };
+
+  const N = 44;
+  const pts = curve.getSpacedPoints(N);
+  const up = new THREE.Vector3(0, 1, 0);
+  const one = new THREE.Vector3(1, 1, 1);
+  const q = new THREE.Quaternion();
+  const m4 = new THREE.Matrix4();
+  const surf = [], body = [], rails = [];
+
+  for (let i = 0; i < N; i++) {
+    const a = pts[i], b = pts[i + 1];
+    const mx = (a.x + b.x) / 2, mz = (a.z + b.z) / 2;
+    if (mx < LANE_START_X) continue;
+    const dx = b.x - a.x, dz = b.z - a.z;
+    const len = Math.hypot(dx, dz);
+    q.setFromAxisAngle(up, Math.atan2(-dz, dx));
+    const nx = -dz / len, nz = dx / len;   // lateral normal in xz
+
+    // rubber surface
+    let g = new THREE.BoxGeometry(len + 0.08, 0.14, LANE_W);
+    g.applyMatrix4(m4.compose(new THREE.Vector3(mx, SURF_Y - 0.08, mz), q, one));
+    surf.push(g);
+
+    // steel body underneath
+    g = new THREE.BoxGeometry(len + 0.08, 0.16, LANE_W + 0.22);
+    g.applyMatrix4(m4.compose(new THREE.Vector3(mx, SURF_Y - 0.23, mz), q, one));
+    body.push(g);
+
+    // side rails
+    for (const s of [-1, 1]) {
+      const off = s * (LANE_W / 2 + 0.05);
+      g = new THREE.BoxGeometry(len + 0.08, 0.26, 0.1);
+      g.applyMatrix4(m4.compose(new THREE.Vector3(mx + nx * off, SURF_Y + 0.12, mz + nz * off), q, one));
+      rails.push(g);
     }
   }
 
-  // ── Transition ramp belt → table ──
-  box(0.5, 0.18, 2.1, 0x243d2f, 3.6, BELT_Y + 0.03, 0, scene, 0.3, 0.7);
+  const addMerged = (geos, material) => {
+    const mesh = new THREE.Mesh(mergeGeometries(geos), material);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    scene.add(mesh);
+    geos.forEach(g => g.dispose());
+  };
+  addMerged(surf,  mat(0x0d1512, 0.85, 0.1));
+  addMerged(body,  mat(0x1e2e28, 0.6, 0.3));
+  addMerged(rails, mat(0x4a6358, 0.5, 0.4));
 
-  // ── Lane dividers on the table ──
-  // 3 lanes: z ≈ -3.2, 0, +3.2
-  for (const z of [-1.6, 1.6]) {
-    box(TABLE_W, 0.3, 0.12, 0x2d4a3c, TABLE_X, TABLE_Y + 0.26, z, scene, 0.3, 0.5);
-  }
-
-  // ── Grade labels above each lane ──
-  addLabel('MENTAH', TABLE_X - 0.5, TABLE_Y + 1.5, BIN_Z.unripe,    0x69a95b, 3.0, 0.55);
-  addLabel('½ MATANG', TABLE_X - 0.5, TABLE_Y + 1.5, BIN_Z.half_ripe, 0xe4c94f, 3.2, 0.55);
-  addLabel('MATANG',  TABLE_X - 0.5, TABLE_Y + 1.5, BIN_Z.ripe,     0xf28a32, 3.0, 0.55);
-
-  // ── Diverter arm — sits at x=3.0 on the belt, rotates to steer oranges ──
-  // Pivot point is at belt centre; arm sweeps on Z axis
-  diverterArm = new THREE.Group();
-  diverterArm.position.set(3.0, 0.78, 0);
-  scene.add(diverterArm);
-
-  // Arm body
-  const armMesh = new THREE.Mesh(
-    new THREE.BoxGeometry(0.14, 0.18, 2.6),
-    mat(0xe4a94f, 0.4, 0.5)
-  );
-  armMesh.castShadow = true;
-  diverterArm.add(armMesh);
-
-  // Pivot knob
-  const knob = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.14, 0.14, 0.22, 12),
-    mat(0x8ba594, 0.3, 0.7)
-  );
-  knob.rotation.x = Math.PI / 2;
-  diverterArm.add(knob);
-
-  // Actuator rod above
-  const rod = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.04, 0.04, 0.9, 8),
-    mat(0x9caea4, 0.3, 0.8)
-  );
-  rod.position.y = 0.55;
-  diverterArm.add(rod);
-
-  // ── Bins ──
-  buildBins(TABLE_X, TABLE_Y);
-}
-
-function buildBins(tableX, tableY) {
-  const entries = [
-    { grade: 'unripe',    color: GRADE_COLOR.unripe,    z: BIN_Z.unripe,    hexStr: '#69a95b' },
-    { grade: 'half_ripe', color: GRADE_COLOR.half_ripe, z: BIN_Z.half_ripe, hexStr: '#e4c94f' },
-    { grade: 'ripe',      color: GRADE_COLOR.ripe,      z: BIN_Z.ripe,      hexStr: '#f28a32' },
-  ];
-
-  for (const { color, z, hexStr } of entries) {
-    const g = new THREE.Group();
-    // Bins sit at the far end of the table
-    g.position.set(tableX + 1.8, tableY + 0.11, z);
-    scene.add(g);
-
-    const W = 1.5, H = 0.9, D = 2.8, WALL = 0.09;
-    const bodyColor = 0x243830;
-    const rimColor  = 0x3a5a48;
-
-    // Bottom
-    box(W, 0.10, D, bodyColor, 0, -H / 2 + 0.05, 0, g, 0.3);
-    // Back wall
-    box(W, H, WALL, rimColor,  0, 0, -D / 2 + WALL / 2, g, 0.3, 0.5);
-    // Left wall
-    box(WALL, H, D, rimColor, -W / 2 + WALL / 2, 0, 0, g, 0.3, 0.5);
-    // Right wall
-    box(WALL, H, D, rimColor,  W / 2 - WALL / 2, 0, 0, g, 0.3, 0.5);
-    // Front wall (shorter — open top view)
-    box(W, H * 0.6, WALL, rimColor, 0, -H * 0.2, D / 2 - WALL / 2, g, 0.3, 0.5);
-
-    // Colored inner floor
-    const innerFloor = new THREE.Mesh(
-      new THREE.PlaneGeometry(W - WALL * 2 - 0.1, D - WALL * 2 - 0.1),
-      new THREE.MeshStandardMaterial({ color, roughness: 0.8, metalness: 0 })
-    );
-    innerFloor.rotation.x = -Math.PI / 2;
-    innerFloor.position.set(0, -H / 2 + 0.11, 0);
-    g.add(innerFloor);
-
-    // Color stripe on front exterior
-    const stripe = new THREE.Mesh(
-      new THREE.BoxGeometry(W, H * 0.18, 0.06),
-      new THREE.MeshBasicMaterial({ color })
-    );
-    stripe.position.set(0, H * 0.1, D / 2 + 0.04);
-    g.add(stripe);
-
-    // Emissive glow dot above bin
-    const dot = new THREE.Mesh(
-      new THREE.SphereGeometry(0.08, 10, 10),
-      new THREE.MeshBasicMaterial({ color })
-    );
-    dot.position.set(0, H / 2 + 0.25, 0);
-    g.add(dot);
-
-    // Small point light inside bin matching its color
-    const binGlow = new THREE.PointLight(color, 3, 3.5);
-    binGlow.position.set(0, 0, 0);
-    g.add(binGlow);
+  // Legs
+  for (const u of [0.55, 0.9]) {
+    const p = curve.getPointAt(u);
+    box(0.18, SURF_Y - 0.31 - BIN_FLOOR, 0.18, 0x3a5248, p.x, (SURF_Y - 0.31 + BIN_FLOOR) / 2, p.z, scene, 0.5);
   }
 }
 
-function addLabel(text, x, y, z, color, planeW = 3.2, planeH = 0.55) {
-  const canvas = document.createElement('canvas');
-  canvas.width = 512; canvas.height = 96;
-  const ctx = canvas.getContext('2d');
-  // Subtle background pill
-  ctx.fillStyle = 'rgba(0,0,0,0.45)';
-  const r = 18;
-  ctx.beginPath();
-  ctx.moveTo(r, 0); ctx.lineTo(512 - r, 0);
-  ctx.quadraticCurveTo(512, 0, 512, r);
-  ctx.lineTo(512, 96 - r);
-  ctx.quadraticCurveTo(512, 96, 512 - r, 96);
-  ctx.lineTo(r, 96);
-  ctx.quadraticCurveTo(0, 96, 0, 96 - r);
-  ctx.lineTo(0, r);
-  ctx.quadraticCurveTo(0, 0, r, 0);
-  ctx.closePath();
-  ctx.fill();
-  // Text
-  ctx.fillStyle = '#' + color.toString(16).padStart(6, '0');
-  ctx.font = 'bold 38px Arial';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(text, 256, 50);
-  const tex = new THREE.CanvasTexture(canvas);
-  const mesh = new THREE.Mesh(
-    new THREE.PlaneGeometry(planeW, planeH),
-    new THREE.MeshBasicMaterial({ map: tex, transparent: true, side: THREE.DoubleSide, depthWrite: false })
+// ── Collection bins (open crates that actually fill up) ───────────────────────
+
+const BIN_SLOTS = [
+  { x: -0.38, z: -0.8, l: 0 }, { x: 0.38, z: -0.8, l: 0 },
+  { x: -0.38, z:  0.0, l: 0 }, { x: 0.38, z:  0.0, l: 0 },
+  { x: -0.38, z:  0.8, l: 0 }, { x: 0.38, z:  0.8, l: 0 },
+  { x:  0.0,  z: -0.4, l: 1 }, { x: 0.0,  z:  0.4, l: 1 },
+];
+
+function binText(grade, n) {
+  const name = grade === 'half_ripe' ? '½ MATANG' : GRADE_LABEL[grade].toUpperCase();
+  return `${name}  ·  ${n}`;
+}
+
+function buildBin(grade) {
+  const z = BIN_Z[grade];
+  const color = GRADE_COLOR[grade];
+  const g = new THREE.Group();
+  g.position.set(BIN_CX, 0, z);
+  scene.add(g);
+
+  const W = 1.8, D = 2.6, H = 1.1, T = 0.1;
+  const crate = 0x2a4036, rim = 0x3f5f4d;
+  const midY = BIN_FLOOR + H / 2;
+
+  box(W, T, D, crate, 0, BIN_FLOOR + T / 2, 0, g, 0.3, 0.6);                       // floor
+  box(T, H, D, rim, W / 2 - T / 2, midY, 0, g, 0.3, 0.5);                           // back wall
+  box(T, H * 0.5, D, rim, -W / 2 + T / 2, BIN_FLOOR + H * 0.25, 0, g, 0.3, 0.5);    // lane-side wall (low)
+  box(W, H, T, rim, 0, midY, -D / 2 + T / 2, g, 0.3, 0.5);                          // side walls
+  box(W, H, T, rim, 0, midY,  D / 2 - T / 2, g, 0.3, 0.5);
+
+  // Coloured inner floor
+  const inner = new THREE.Mesh(
+    new THREE.PlaneGeometry(W - 0.2, D - 0.2),
+    new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.25, roughness: 0.9 })
   );
-  mesh.position.set(x, y, z);
-  // Always face camera (billboard) — approximate by zeroing Y rotation
-  mesh.rotation.y = 0;
-  scene.add(mesh);
-  return mesh;
+  inner.rotation.x = -Math.PI / 2;
+  inner.position.set(0, BIN_FLOOR + T + 0.005, 0);
+  g.add(inner);
+
+  // Grade stripe on the camera-facing wall
+  const stripe = new THREE.Mesh(
+    new THREE.BoxGeometry(W * 0.8, 0.16, 0.04),
+    new THREE.MeshBasicMaterial({ color })
+  );
+  stripe.position.set(0, BIN_FLOOR + H * 0.72, D / 2 + 0.02);
+  g.add(stripe);
+
+  const glow = new THREE.PointLight(color, 5, 4);
+  glow.position.set(0, 0.3, 0);
+  g.add(glow);
+
+  const label = addLabel(binText(grade, 0), BIN_CX, 1.85, z, color, 2.9, 0.55);
+  bins[grade] = { cx: BIN_CX, z, next: 0, items: [], label };
 }
 
 // ─── Orange lifecycle ─────────────────────────────────────────────────────────
 
-// Orange belt height
-const BELT_TOP_Y = 1.08;
-// Sorting table surface Y
-const TABLE_TOP_Y = 0.78;
-// Diverter x position on belt
-const DIVERTER_X = 3.0;
-// Bin landing x (far end of sorting table)
-const BIN_X = 8.8;
+const _axis = new THREE.Vector3();
+const _q    = new THREE.Quaternion();
+const _v    = new THREE.Vector3();
+
+function rollBody(o, dirX, dirZ, dist) {
+  // Rolling about (up × direction) by distance / radius
+  _axis.set(dirZ, 0, -dirX);
+  _q.setFromAxisAngle(_axis, dist / ORANGE_R);
+  o.body.quaternion.premultiply(_q);
+}
 
 function spawnOrange(overrideRGB = null) {
   const { r, g, b } = overrideRGB || randomOrangeRGB();
-  const color = rgbToThreeColor(r, g, b);
 
   const group = new THREE.Group();
+  const body  = new THREE.Group();
+  group.add(body);
 
-  const fruit = new THREE.Mesh(
-    new THREE.SphereGeometry(0.36, 28, 22),
-    new THREE.MeshStandardMaterial({ color, roughness: 0.72 })
-  );
+  const fruitMat = new THREE.MeshStandardMaterial({
+    color: rgbToThreeColor(r, g, b),
+    roughness: 0.5,
+    metalness: 0,
+    bumpMap: peelBump,
+    bumpScale: 0.6,
+  });
+  const fruit = new THREE.Mesh(fruitGeo, fruitMat);
   fruit.scale.set(1, 0.91, 1);
   fruit.castShadow = true;
-  group.add(fruit);
+  body.add(fruit);
 
-  const stem = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.035, 0.045, 0.12, 8),
-    mat(0x476c36)
-  );
+  const stem = new THREE.Mesh(stemGeo, stemMat);
   stem.position.y = 0.34;
   stem.rotation.z = 0.25;
-  group.add(stem);
+  body.add(stem);
 
-  const leaf = new THREE.Mesh(
-    new THREE.SphereGeometry(0.12, 12, 8),
-    mat(0x4d8b48)
-  );
+  const leaf = new THREE.Mesh(leafGeo, leafMat);
   leaf.scale.set(1.8, 0.35, 0.7);
   leaf.position.set(0.12, 0.4, 0);
   leaf.rotation.z = -0.35;
-  group.add(leaf);
+  body.add(leaf);
 
-  group.position.set(BELT_START_X, BELT_TOP_Y, 0);
+  body.rotation.y = Math.random() * Math.PI * 2;
+
+  // Grade ring: appears once the sensor has classified the fruit
+  const ring = new THREE.Mesh(
+    ringGeo,
+    new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9, toneMapped: false })
+  );
+  ring.rotation.x = Math.PI / 2;
+  ring.position.y = -0.1;
+  ring.visible = false;
+  group.add(ring);
+
+  group.position.set(BELT_START_X, 2.5, 0);   // starts inside the hopper
   scene.add(group);
 
   activeOranges.push({
-    group,
+    group, body, fruitMat, ring,
     r, g, b,
-    // phases: belt → wait_divert → slide_z → drop → done
-    phase: 'belt',
-    classified: false,
-    classifyPending: false,
-    grade: null,
-    hue: null,
-    latencyMs: null,
-    modeUsed: null,
-    t: 0,
-    from: null,
-    to: null,
-    duration: 0,
+    // phases: feed → belt → lane → drop → bounce → settled → vanish → done
+    phase: 'feed',
+    vy: 0, bounced: false,
+    classified: false, classifyPending: false,
+    grade: null, hue: null, latencyMs: null, modeUsed: null,
+    s: 0, t: 0, T: 0, k: 1,
+    from: null, to: null,
+    disposed: false,
   });
 }
 
-function disposeGroup(g) {
-  g.traverse(o => {
-    if (o.geometry) o.geometry.dispose();
-    if (o.material) {
-      if (Array.isArray(o.material)) o.material.forEach(m => m.dispose());
-      else o.material.dispose();
-    }
-  });
+function disposeOrange(o) {
+  if (o.disposed) return;
+  o.disposed = true;
+  scene.remove(o.group);
+  o.fruitMat.dispose();
+  o.ring.material.dispose();
 }
 
 async function triggerClassify(o) {
   if (o.classifyPending || o.classified) return;
   o.classifyPending = true;
   const result = await classifyOrange(o.r, o.g, o.b);
-  o.grade          = result.grade;
-  o.hue            = result.hue;
-  o.latencyMs      = result.latencyMs;
-  o.modeUsed       = result.mode;
-  o.classified     = true;
+  if (o.disposed) return;   // scene was reset while waiting
+  o.grade           = result.grade;
+  o.hue             = result.hue;
+  o.latencyMs       = result.latencyMs;
+  o.modeUsed        = result.mode;
+  o.classified      = true;
   o.classifyPending = false;
+
+  // Visual feedback: ring in the grade colour + sensor flash
+  o.ring.material.color.setHex(GRADE_COLOR[o.grade]);
+  o.ring.visible = true;
+  scanFlash.t = 0.4;
+  scanFlash.color = GRADE_COLOR[o.grade];
+}
+
+function clearBin(bin) {
+  for (const it of bin.items) { it.phase = 'vanish'; it.t = 0; }
+  bin.items.length = 0;
+}
+
+function startDrop(o) {
+  const bin = bins[o.grade];
+  if (bin.next === 0 && bin.items.length) clearBin(bin);   // crate full → empty it
+  const slot = BIN_SLOTS[bin.next];
+  bin.next = (bin.next + 1) % BIN_SLOTS.length;
+  bin.items.push(o);
+
+  o.from = o.group.position.clone();
+  o.to = new THREE.Vector3(
+    bin.cx + slot.x,
+    BIN_FLOOR + 0.1 + ORANGE_R * 0.91 + slot.l * 0.5,
+    bin.z + slot.z
+  );
+  o.T = Math.sqrt(2 * (o.from.y - o.to.y) / GRAVITY);
+  // keep some forward momentum from the lane at the start of the fall
+  o.k = THREE.MathUtils.clamp(LANE_SPEED * o.T / (o.to.x - o.from.x), 1, 2.2);
+  o.t = 0;
+  o.phase = 'drop';
+
+  updateCounts(o.grade);
+  addActivityRow(o);
 }
 
 function updateOranges(dt) {
-  for (const o of activeOranges) {
-    if (o.phase === 'done') continue;
+  const now = clock.elapsedTime;
 
-    // ── PHASE 1: travel along belt ──────────────────────
-    if (o.phase === 'belt') {
-      const beltSpeed = 2.8 * speed;
-      o.group.position.x += beltSpeed * dt;
-      o.group.rotation.z -= dt * 2.2;
+  // ── Belt traffic, front to back (keeps spacing + one-at-a-time gate) ──
+  const onBelt = activeOranges
+    .filter(o => o.phase === 'belt')
+    .sort((a, b) => b.group.position.x - a.group.position.x);
 
-      // Fire classify when it hits the sensor
-      if (!o.classifyPending && !o.classified && o.group.position.x >= SENSOR_X) {
-        triggerClassify(o);
-      }
+  let frontX = Infinity;
+  for (const o of onBelt) {
+    const p = o.group.position;
 
-      // Reached the diverter — wait here until classified
-      if (o.group.position.x >= DIVERTER_X) {
-        o.group.position.x = DIVERTER_X;
-        if (o.classified) {
-          // Kick the diverter arm to the right angle
-          const targetZ = BIN_Z[o.grade];
-          // Map BIN_Z → arm rotation: -3.6 → +0.55, 0 → 0, +3.6 → -0.55 rad
-          diverterTarget = -targetZ * 0.15;
-          o.phase = 'wait_divert';
-          o.t = 0;
-        } else if (!o.classifyPending) {
-          // Snap fallback
-          const result = classifyLocal(o.r, o.g, o.b);
-          o.grade = result.grade; o.hue = result.hue;
-          o.latencyMs = 0; o.modeUsed = 'edge_fallback';
-          o.classified = true;
-        }
-      }
-    }
+    if (!o.classified && !o.classifyPending && p.x >= SENSOR_X) triggerClassify(o);
+    if (o.classified && !gateOwner && p.x >= GATE_REQUEST_X) claimGate(o);
 
-    // ── PHASE 2: wait for diverter arm to rotate ────────
-    else if (o.phase === 'wait_divert') {
-      o.t += dt;
-      // Allow ~0.25 s for arm to swing, then start sliding
-      if (o.t >= 0.25) {
-        const targetZ = BIN_Z[o.grade];
-        o.from = o.group.position.clone();
-        // Slide across table surface to in front of the right bin
-        o.to   = new THREE.Vector3(BIN_X - 1.0, TABLE_TOP_Y, targetZ);
-        o.t    = 0;
-        o.duration = 0.9;
-        o.phase = 'slide';
-        addActivityRow(o);
-        updateCounts(o.grade);
-      }
-    }
+    let limit = frontX - MIN_GAP;
+    // Must hold the gate and see it in position before passing HOLD_X
+    if (!(gateOwner === o && gateReady())) limit = Math.min(limit, HOLD_X);
 
-    // ── PHASE 3: slide across sorting table on table surface ──
-    else if (o.phase === 'slide') {
-      o.t += dt;
-      const p = Math.min(o.t / o.duration, 1);
-      const eased = p * p * (3 - 2 * p);
-      o.group.position.lerpVectors(o.from, o.to, eased);
-      // Roll: rotate on z as it moves in z, x axis as it moves in x
-      o.group.rotation.z -= dt * 3.5 * Math.sign(o.to.z - o.from.z || 1);
-      o.group.rotation.y += dt * 1.5;
+    p.x = Math.max(p.x, Math.min(p.x + BELT_SPEED * dt, limit));
+    o.body.rotateY(dt * 0.6);   // fruit is carried, not rolling, on the belt
+    frontX = p.x;
 
-      if (p >= 1) {
-        // Start drop into bin
-        o.from = o.group.position.clone();
-        o.to   = new THREE.Vector3(BIN_X + 0.2, TABLE_TOP_Y - 0.55, BIN_Z[o.grade]);
-        o.t    = 0;
-        o.duration = 0.45;
-        o.phase = 'drop';
-      }
-    }
-
-    // ── PHASE 4: drop into bin ──────────────────────────
-    else if (o.phase === 'drop') {
-      o.t += dt;
-      const p = Math.min(o.t / o.duration, 1);
-      // Accelerate downward (ease-in)
-      const eased = p * p;
-      o.group.position.lerpVectors(o.from, o.to, eased);
-      o.group.rotation.x += dt * 4;
-
-      if (p >= 1) {
-        scene.remove(o.group);
-        disposeGroup(o.group);
-        o.phase = 'done';
-      }
+    if (p.x >= BELT_X1) {
+      o.phase = 'lane';
+      o.s = p.x - BELT_X1;
     }
   }
 
-  // Animate diverter arm smoothly
-  if (diverterArm) {
-    diverterCurrent += (diverterTarget - diverterCurrent) * Math.min(dt * 8, 1);
-    diverterArm.rotation.y = diverterCurrent;
+  // ── Everything else ──
+  for (const o of activeOranges) {
+    const p = o.group.position;
+
+    switch (o.phase) {
+      case 'feed': {
+        // Drop out of the hopper onto the belt, with a little bounce
+        o.vy -= GRAVITY * dt;
+        p.y += o.vy * dt;
+        o.body.rotateZ(dt * 2.5);
+        if (p.y <= ORANGE_Y) {
+          p.y = ORANGE_Y;
+          if (!o.bounced && Math.abs(o.vy) > 3) { o.vy = -o.vy * 0.22; o.bounced = true; }
+          else { o.vy = 0; o.phase = 'belt'; }
+        }
+        break;
+      }
+
+      case 'lane': {
+        const lane = lanes[o.grade];
+        const px = p.x, pz = p.z;
+        o.s += LANE_SPEED * dt;
+        const u = Math.min(o.s / lane.length, 1);
+        lane.curve.getPointAt(u, _v);
+        p.set(_v.x, ORANGE_Y, _v.z);
+
+        const dx = p.x - px, dz = p.z - pz;
+        const dist = Math.hypot(dx, dz);
+        if (dist > 1e-6) rollBody(o, dx / dist, dz / dist, dist);
+
+        // Once past the flap tips, free the gate for the next fruit
+        if (gateOwner === o && p.x > 5.0) releaseGate();
+
+        if (u >= 1) startDrop(o);
+        break;
+      }
+
+      case 'drop': {
+        o.t += dt;
+        const u  = Math.min(o.t / o.T, 1);
+        const ex = 1 - Math.pow(1 - u, o.k);
+        p.x = o.from.x + (o.to.x - o.from.x) * ex;
+        p.z = o.from.z + (o.to.z - o.from.z) * u;
+        p.y = o.from.y + (o.to.y - o.from.y) * u * u;
+        o.body.rotateZ(-dt * 6);
+        o.body.rotateX(dt * 2);
+        if (u >= 1) {
+          o.phase = 'bounce';
+          o.t = 0;
+          o.ring.visible = false;
+        }
+        break;
+      }
+
+      case 'bounce': {
+        o.t += dt;
+        const u = Math.min(o.t / 0.22, 1);
+        p.y = o.to.y + 0.12 * 4 * u * (1 - u);
+        if (u >= 1) { p.y = o.to.y; o.phase = 'settled'; }
+        break;
+      }
+
+      case 'vanish': {
+        o.t += dt;
+        const u = Math.min(o.t / 0.3, 1);
+        o.group.scale.setScalar(Math.max(1 - u, 0.001));
+        if (u >= 1) { disposeOrange(o); o.phase = 'done'; }
+        break;
+      }
+    }
+
+    if (o.ring.visible) o.ring.scale.setScalar(1 + 0.05 * Math.sin(now * 8));
+  }
+
+  // ── Flaps ease toward their targets ──
+  for (const f of [flapPos, flapNeg]) {
+    if (!f) continue;
+    f.group.rotation.y += (f.target - f.group.rotation.y) * Math.min(dt * 14, 1);
   }
 
   activeOranges = activeOranges.filter(o => o.phase !== 'done');
@@ -803,6 +1074,7 @@ function updateCounts(grade) {
   setText('binHalf',     counts.half_ripe);
   setText('binRipe',     counts.ripe);
   setText('progressText', `${totalProcessed} buah diproses`);
+  if (bins[grade]) setLabelText(bins[grade].label, binText(grade, counts[grade]));
 }
 
 let activitySeq = 0;
@@ -832,40 +1104,60 @@ function addActivityRow(o) {
 
 function animate() {
   requestAnimationFrame(animate);
-  const dt = Math.min(clock.getDelta(), 0.05) * speed;
+  const rawDt = Math.min(clock.getDelta(), 0.05);
+  const active = running && !paused;
+  const dt = active ? rawDt * speed : 0;   // simulation time (frozen while paused)
 
-  // Auto-spawn
-  if (running && !paused) {
-    const elapsed = clock.elapsedTime;
-    if (elapsed - lastSpawnTime >= spawnInterval / speed) {
+  // Auto-spawn (real-time timer, so pausing never causes a burst)
+  if (active) {
+    spawnTimer += rawDt;
+    if (spawnTimer >= spawnInterval / speed) {
+      spawnTimer = 0;
       if (pendingFromImage) {
         spawnOrange(pendingFromImage);
         pendingFromImage = null;
       } else {
         spawnOrange();
       }
-      lastSpawnTime = elapsed;
     }
   }
 
-  // Scanner glow pulse
+  // Belt cleats
+  for (const m of beltMarkers) {
+    m.position.x += BELT_SPEED * dt;
+    if (m.position.x > BELT_X1 - 0.1) m.position.x -= BELT_PERIOD;
+  }
+
+  // Scanner glow
   if (scannerGlowMesh) {
-    scannerPulseT += dt * 2.5;
+    scannerPulseT += rawDt * 2.5;
     const pulse = 0.55 + 0.45 * Math.sin(scannerPulseT);
-    // Check if any orange is near the sensor
     const nearSensor = activeOranges.some(
-      o => o.phase === 'travel' && Math.abs(o.group.position.x - SENSOR_X) < 1.2
+      o => o.phase === 'belt' && Math.abs(o.group.position.x - SENSOR_X) < 0.9
     );
-    const intensity = nearSensor ? 1.0 : pulse * 0.5;
-    scannerGlowMesh.material.color.setHex(
-      nearSensor ? 0x00ffaa : (pulse > 0.7 ? 0x00ff88 : 0x007744)
-    );
-    if (scannerGlowMesh.userData.light) {
-      scannerGlowMesh.userData.light.intensity = nearSensor ? 8 : intensity * 2;
+
+    let col, curtainOpacity, lightI;
+    if (scanFlash.t > 0) {
+      scanFlash.t -= rawDt;
+      col = scanFlash.color; curtainOpacity = 0.4; lightI = 9;
+    } else if (nearSensor) {
+      col = 0x00ffaa; curtainOpacity = 0.25; lightI = 6;
+    } else {
+      col = pulse > 0.7 ? 0x00ff88 : 0x007744;
+      curtainOpacity = 0.04 + 0.04 * pulse; lightI = pulse;
     }
+    scannerGlowMesh.material.color.setHex(col);
+    scannerCurtain.material.color.setHex(col);
+    scannerCurtain.material.opacity = curtainOpacity;
+    scannerGlowMesh.userData.light.color.setHex(col);
+    scannerGlowMesh.userData.light.intensity = lightI;
   }
 
   updateOranges(dt);
+
+  // Billboard labels
+  for (const l of labels) l.quaternion.copy(camera.quaternion);
+
   renderer.render(scene, camera);
 }
 
@@ -933,7 +1225,7 @@ $('saveUrlBtn').addEventListener('click', async () => {
 // Start / Pause / Reset
 $('startBtn').addEventListener('click', () => {
   running = true; paused = false;
-  lastSpawnTime = clock.elapsedTime - spawnInterval / speed;
+  spawnTimer = spawnInterval / speed;   // spawn the first fruit immediately
   updateControls();
 });
 
@@ -944,10 +1236,20 @@ $('pauseBtn').addEventListener('click', () => {
 
 $('resetBtn').addEventListener('click', () => {
   running = false; paused = false;
-  for (const o of activeOranges) { scene.remove(o.group); disposeGroup(o.group); }
+  for (const o of activeOranges) disposeOrange(o);
   activeOranges = [];
+  releaseGate();
+  flapPos.group.rotation.y = 0;
+  flapNeg.group.rotation.y = 0;
+  pendingFromImage = null;
+
   counts.unripe = 0; counts.half_ripe = 0; counts.ripe = 0;
   totalProcessed = 0; activitySeq = 0;
+  for (const grade of Object.keys(bins)) {
+    bins[grade].next = 0;
+    bins[grade].items.length = 0;
+    setLabelText(bins[grade].label, binText(grade, 0));
+  }
   for (const mode of ['cloud', 'edge']) {
     latency[mode] = { samples: [], sum: 0, min: Infinity, max: -Infinity };
   }
@@ -1037,7 +1339,11 @@ async function handleImageFile(file) {
 
   $('spawnFromImage').onclick = () => {
     pendingFromImage = { r, g, b };
-    if (!running) { running = true; paused = false; lastSpawnTime = clock.elapsedTime - spawnInterval / speed; updateControls(); }
+    if (!running) {
+      running = true; paused = false;
+      spawnTimer = spawnInterval / speed;
+      updateControls();
+    }
   };
 }
 
