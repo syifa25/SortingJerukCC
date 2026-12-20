@@ -32,7 +32,87 @@ let workerUrl = localStorage.getItem('workerUrl') || '';
 // ─── Three.js globals ─────────────────────────────────────────────────────────
 
 let scene, camera, renderer, clock;
-let activeOranges = []; // { mesh, item, phase, t, duration, from, to, classified }
+let activeOranges = [];
+
+// ─── Camera orbit state ───────────────────────────────────────────────────────
+
+const orbit = {
+  theta: 0.42,   // horizontal angle (radians)
+  phi:   0.42,   // vertical angle
+  radius: 15,
+  target: new THREE.Vector3(1, 0.8, 0),
+  dragging: false,
+  lastX: 0, lastY: 0,
+};
+
+function applyOrbit() {
+  const x = orbit.target.x + orbit.radius * Math.sin(orbit.phi) * Math.sin(orbit.theta);
+  const y = orbit.target.y + orbit.radius * Math.cos(orbit.phi);
+  const z = orbit.target.z + orbit.radius * Math.sin(orbit.phi) * Math.cos(orbit.theta);
+  camera.position.set(x, y, z);
+  camera.lookAt(orbit.target);
+}
+
+function initCameraControls(el) {
+  el.addEventListener('mousedown', e => {
+    orbit.dragging = true;
+    orbit.lastX = e.clientX;
+    orbit.lastY = e.clientY;
+  });
+  window.addEventListener('mouseup',  () => { orbit.dragging = false; });
+  window.addEventListener('mousemove', e => {
+    if (!orbit.dragging) return;
+    const dx = e.clientX - orbit.lastX;
+    const dy = e.clientY - orbit.lastY;
+    orbit.lastX = e.clientX;
+    orbit.lastY = e.clientY;
+    orbit.theta -= dx * 0.008;
+    orbit.phi    = Math.max(0.12, Math.min(Math.PI / 2 - 0.05, orbit.phi + dy * 0.006));
+    applyOrbit();
+  });
+  el.addEventListener('wheel', e => {
+    e.preventDefault();
+    orbit.radius = Math.max(5, Math.min(28, orbit.radius + e.deltaY * 0.02));
+    applyOrbit();
+  }, { passive: false });
+
+  // Touch support
+  let lastTouchDist = 0;
+  el.addEventListener('touchstart', e => {
+    if (e.touches.length === 1) {
+      orbit.dragging = true;
+      orbit.lastX = e.touches[0].clientX;
+      orbit.lastY = e.touches[0].clientY;
+    } else if (e.touches.length === 2) {
+      orbit.dragging = false;
+      lastTouchDist = Math.hypot(
+        e.touches[0].clientX - e.touches[1].clientX,
+        e.touches[0].clientY - e.touches[1].clientY
+      );
+    }
+  });
+  el.addEventListener('touchmove', e => {
+    e.preventDefault();
+    if (e.touches.length === 1 && orbit.dragging) {
+      const dx = e.touches[0].clientX - orbit.lastX;
+      const dy = e.touches[0].clientY - orbit.lastY;
+      orbit.lastX = e.touches[0].clientX;
+      orbit.lastY = e.touches[0].clientY;
+      orbit.theta -= dx * 0.008;
+      orbit.phi    = Math.max(0.12, Math.min(Math.PI / 2 - 0.05, orbit.phi + dy * 0.006));
+      applyOrbit();
+    } else if (e.touches.length === 2) {
+      const dist = Math.hypot(
+        e.touches[0].clientX - e.touches[1].clientX,
+        e.touches[0].clientY - e.touches[1].clientY
+      );
+      orbit.radius = Math.max(5, Math.min(28, orbit.radius - (dist - lastTouchDist) * 0.05));
+      lastTouchDist = dist;
+      applyOrbit();
+    }
+  }, { passive: false });
+  el.addEventListener('touchend', () => { orbit.dragging = false; });
+}
 
 // ─── DOM helpers ──────────────────────────────────────────────────────────────
 
@@ -100,12 +180,13 @@ async function classifyOrange(r, g, b) {
   return { ...result, mode, latencyMs };
 }
 
-async function classifyImageCloud(base64) {
+async function classifyImageCloud(r, g, b) {
+  // Worker /classify-image now accepts {r,g,b} — extraction happens client-side
   const url = workerUrl.replace(/\/$/, '') + '/classify-image';
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ image: base64 }),
+    body: JSON.stringify({ r, g, b }),
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
@@ -184,6 +265,11 @@ function rgbToThreeColor(r, g, b) {
 let scannerGlowMesh = null;
 let scannerPulseT = 0;
 
+// Diverter arm — rotates on Y axis to push oranges into the right lane
+let diverterArm = null;
+let diverterTarget = 0;   // target rotation.z in radians
+let diverterCurrent = 0;
+
 function initThree() {
   scene = new THREE.Scene();
   scene.background = new THREE.Color(0x0e1c17);
@@ -256,6 +342,8 @@ function initThree() {
   scene.add(grid);
 
   buildScene();
+  initCameraControls(sceneEl);
+  applyOrbit();
   window.addEventListener('resize', onResize);
   animate();
 }
@@ -389,6 +477,36 @@ function buildScene() {
   addLabel('½ MATANG', TABLE_X - 0.5, TABLE_Y + 1.5, BIN_Z.half_ripe, 0xe4c94f, 3.2, 0.55);
   addLabel('MATANG',  TABLE_X - 0.5, TABLE_Y + 1.5, BIN_Z.ripe,     0xf28a32, 3.0, 0.55);
 
+  // ── Diverter arm — sits at x=3.0 on the belt, rotates to steer oranges ──
+  // Pivot point is at belt centre; arm sweeps on Z axis
+  diverterArm = new THREE.Group();
+  diverterArm.position.set(3.0, 0.78, 0);
+  scene.add(diverterArm);
+
+  // Arm body
+  const armMesh = new THREE.Mesh(
+    new THREE.BoxGeometry(0.14, 0.18, 2.6),
+    mat(0xe4a94f, 0.4, 0.5)
+  );
+  armMesh.castShadow = true;
+  diverterArm.add(armMesh);
+
+  // Pivot knob
+  const knob = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.14, 0.14, 0.22, 12),
+    mat(0x8ba594, 0.3, 0.7)
+  );
+  knob.rotation.x = Math.PI / 2;
+  diverterArm.add(knob);
+
+  // Actuator rod above
+  const rod = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.04, 0.04, 0.9, 8),
+    mat(0x9caea4, 0.3, 0.8)
+  );
+  rod.position.y = 0.55;
+  diverterArm.add(rod);
+
   // ── Bins ──
   buildBins(TABLE_X, TABLE_Y);
 }
@@ -491,6 +609,15 @@ function addLabel(text, x, y, z, color, planeW = 3.2, planeH = 0.55) {
 
 // ─── Orange lifecycle ─────────────────────────────────────────────────────────
 
+// Orange belt height
+const BELT_TOP_Y = 1.08;
+// Sorting table surface Y
+const TABLE_TOP_Y = 0.78;
+// Diverter x position on belt
+const DIVERTER_X = 3.0;
+// Bin landing x (far end of sorting table)
+const BIN_X = 8.8;
+
 function spawnOrange(overrideRGB = null) {
   const { r, g, b } = overrideRGB || randomOrangeRGB();
   const color = rgbToThreeColor(r, g, b);
@@ -522,13 +649,14 @@ function spawnOrange(overrideRGB = null) {
   leaf.rotation.z = -0.35;
   group.add(leaf);
 
-  group.position.set(BELT_START_X, 1.15, 0);
+  group.position.set(BELT_START_X, BELT_TOP_Y, 0);
   scene.add(group);
 
   activeOranges.push({
     group,
     r, g, b,
-    phase: 'travel',   // travel → classify → sort → done
+    // phases: belt → wait_divert → slide_z → drop → done
+    phase: 'belt',
     classified: false,
     classifyPending: false,
     grade: null,
@@ -536,6 +664,9 @@ function spawnOrange(overrideRGB = null) {
     latencyMs: null,
     modeUsed: null,
     t: 0,
+    from: null,
+    to: null,
+    duration: 0,
   });
 }
 
@@ -549,17 +680,15 @@ function disposeGroup(g) {
   });
 }
 
-// Called when orange crosses the sensor line
 async function triggerClassify(o) {
   if (o.classifyPending || o.classified) return;
   o.classifyPending = true;
-
   const result = await classifyOrange(o.r, o.g, o.b);
-  o.grade     = result.grade;
-  o.hue       = result.hue;
-  o.latencyMs = result.latencyMs;
-  o.modeUsed  = result.mode;
-  o.classified = true;
+  o.grade          = result.grade;
+  o.hue            = result.hue;
+  o.latencyMs      = result.latencyMs;
+  o.modeUsed       = result.mode;
+  o.classified     = true;
   o.classifyPending = false;
 }
 
@@ -567,48 +696,82 @@ function updateOranges(dt) {
   for (const o of activeOranges) {
     if (o.phase === 'done') continue;
 
-    if (o.phase === 'travel') {
-      // Move along belt
+    // ── PHASE 1: travel along belt ──────────────────────
+    if (o.phase === 'belt') {
       const beltSpeed = 2.8 * speed;
       o.group.position.x += beltSpeed * dt;
-      o.group.rotation.z -= dt * 2;
+      o.group.rotation.z -= dt * 2.2;
 
-      // Trigger classification as it crosses sensor
+      // Fire classify when it hits the sensor
       if (!o.classifyPending && !o.classified && o.group.position.x >= SENSOR_X) {
         triggerClassify(o);
       }
 
-      // Once classified and past sensor, start divert arc
-      if (o.classified && o.group.position.x >= SENSOR_X + 0.6) {
-        const targetZ = BIN_Z[o.grade];
-        o.from = o.group.position.clone();
-        // Land in the bin on the sorting table (table center x=6.5, bin offset +1.8 → 8.3)
-        o.to   = new THREE.Vector3(8.3, 0.55, targetZ);
-        o.t    = 0;
-        o.duration = 1.4;
-        o.phase = 'sort';
-        addActivityRow(o);
-        updateCounts(o.grade);
-      }
-
-      // If still unclassified and ran off belt end, snap classify and divert
-      if (!o.classified && o.group.position.x > BELT_END_X - 0.5) {
-        const result = classifyLocal(o.r, o.g, o.b);
-        o.grade = result.grade;
-        o.hue   = result.hue;
-        o.latencyMs = 0;
-        o.modeUsed  = 'edge_fallback';
-        o.classified = true;
+      // Reached the diverter — wait here until classified
+      if (o.group.position.x >= DIVERTER_X) {
+        o.group.position.x = DIVERTER_X;
+        if (o.classified) {
+          // Kick the diverter arm to the right angle
+          const targetZ = BIN_Z[o.grade];
+          // Map BIN_Z → arm rotation: -3.6 → +0.55, 0 → 0, +3.6 → -0.55 rad
+          diverterTarget = -targetZ * 0.15;
+          o.phase = 'wait_divert';
+          o.t = 0;
+        } else if (!o.classifyPending) {
+          // Snap fallback
+          const result = classifyLocal(o.r, o.g, o.b);
+          o.grade = result.grade; o.hue = result.hue;
+          o.latencyMs = 0; o.modeUsed = 'edge_fallback';
+          o.classified = true;
+        }
       }
     }
 
-    else if (o.phase === 'sort') {
+    // ── PHASE 2: wait for diverter arm to rotate ────────
+    else if (o.phase === 'wait_divert') {
+      o.t += dt;
+      // Allow ~0.25 s for arm to swing, then start sliding
+      if (o.t >= 0.25) {
+        const targetZ = BIN_Z[o.grade];
+        o.from = o.group.position.clone();
+        // Slide across table surface to in front of the right bin
+        o.to   = new THREE.Vector3(BIN_X - 1.0, TABLE_TOP_Y, targetZ);
+        o.t    = 0;
+        o.duration = 0.9;
+        o.phase = 'slide';
+        addActivityRow(o);
+        updateCounts(o.grade);
+      }
+    }
+
+    // ── PHASE 3: slide across sorting table on table surface ──
+    else if (o.phase === 'slide') {
       o.t += dt;
       const p = Math.min(o.t / o.duration, 1);
       const eased = p * p * (3 - 2 * p);
       o.group.position.lerpVectors(o.from, o.to, eased);
-      o.group.position.y += Math.sin(p * Math.PI) * 1.3;
-      o.group.rotation.z += dt * 2.5;
+      // Roll: rotate on z as it moves in z, x axis as it moves in x
+      o.group.rotation.z -= dt * 3.5 * Math.sign(o.to.z - o.from.z || 1);
+      o.group.rotation.y += dt * 1.5;
+
+      if (p >= 1) {
+        // Start drop into bin
+        o.from = o.group.position.clone();
+        o.to   = new THREE.Vector3(BIN_X + 0.2, TABLE_TOP_Y - 0.55, BIN_Z[o.grade]);
+        o.t    = 0;
+        o.duration = 0.45;
+        o.phase = 'drop';
+      }
+    }
+
+    // ── PHASE 4: drop into bin ──────────────────────────
+    else if (o.phase === 'drop') {
+      o.t += dt;
+      const p = Math.min(o.t / o.duration, 1);
+      // Accelerate downward (ease-in)
+      const eased = p * p;
+      o.group.position.lerpVectors(o.from, o.to, eased);
+      o.group.rotation.x += dt * 4;
 
       if (p >= 1) {
         scene.remove(o.group);
@@ -616,6 +779,12 @@ function updateOranges(dt) {
         o.phase = 'done';
       }
     }
+  }
+
+  // Animate diverter arm smoothly
+  if (diverterArm) {
+    diverterCurrent += (diverterTarget - diverterCurrent) * Math.min(dt * 8, 1);
+    diverterArm.rotation.y = diverterCurrent;
   }
 
   activeOranges = activeOranges.filter(o => o.phase !== 'done');
@@ -822,27 +991,34 @@ async function handleImageFile(file) {
   $('imageDetails').textContent = 'Menganalisis…';
   $('imageLatencyInfo').textContent = '';
 
+  // Always extract color locally first (works without a deployed worker)
+  let extracted;
+  try {
+    extracted = await extractDominantColorLocal(base64);
+  } catch (err) {
+    $('imageGrade').textContent = 'Error';
+    $('imageDetails').textContent = 'Gagal membaca gambar: ' + err.message;
+    return;
+  }
+
+  const { r, g, b } = extracted;
   const t0 = performance.now();
   let result;
 
   try {
     if (classifyMode === 'cloud' && workerUrl) {
-      result = await classifyImageCloud(base64);
-      const ms = (performance.now() - t0).toFixed(1);
-      recordLatency('cloud', Number(ms));
+      // Send pre-extracted RGB to worker
+      result = await classifyImageCloud(r, g, b);
+      const ms = +(performance.now() - t0).toFixed(1);
+      recordLatency('cloud', ms);
       result.latencyMs = ms;
       result.modeUsed = 'cloud';
     } else {
-      // Edge: extract dominant color in browser using canvas
-      const { r, g, b } = await extractDominantColorLocal(base64);
       result = classifyLocal(r, g, b);
-      const ms = (performance.now() - t0).toFixed(1);
-      recordLatency('edge', Number(ms));
+      const ms = +(performance.now() - t0).toFixed(1);
+      recordLatency('edge', ms);
       result.latencyMs = ms;
       result.modeUsed = 'edge';
-      result.extracted_r = r;
-      result.extracted_g = g;
-      result.extracted_b = b;
     }
   } catch (err) {
     $('imageGrade').textContent = 'Error';
@@ -852,9 +1028,6 @@ async function handleImageFile(file) {
 
   const grade = result.grade;
   const color = GRADE_HEX[grade] || '#fff';
-  const r = result.extracted_r ?? result.r;
-  const g = result.extracted_g ?? result.g;
-  const b = result.extracted_b ?? result.b;
 
   $('imageSwatch').style.background = `rgb(${r},${g},${b})`;
   $('imageGrade').textContent = GRADE_LABEL[grade] || grade;
@@ -862,7 +1035,6 @@ async function handleImageFile(file) {
   $('imageDetails').textContent = `RGB: ${r}, ${g}, ${b}  |  Hue: ${result.hue}°`;
   $('imageLatencyInfo').textContent = `${result.modeUsed === 'cloud' ? '☁' : '⚡'} ${result.latencyMs} ms`;
 
-  // Store for spawn
   $('spawnFromImage').onclick = () => {
     pendingFromImage = { r, g, b };
     if (!running) { running = true; paused = false; lastSpawnTime = clock.elapsedTime - spawnInterval / speed; updateControls(); }
