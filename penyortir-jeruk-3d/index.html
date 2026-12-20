@@ -4,83 +4,246 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#101a18" />
-    <title>OrangeSort 3D — Penyortir Jeruk</title>
+    <title>OrangeSort 3D — Cloud Classifier</title>
   </head>
   <body>
     <div class="app-shell">
+
+      <!-- ── TOP BAR ──────────────────────────────────────── -->
       <header class="topbar">
         <div class="brand">
           <div class="brand-mark">🍊</div>
-          <div><strong>OrangeSort <span>3D</span></strong><small>SIMULASI PENYORTIR JERUK OTOMATIS</small></div>
+          <div>
+            <strong>OrangeSort <span>3D</span></strong>
+            <small>CLOUD COMPUTING · CONVEYOR SIMULATION</small>
+          </div>
         </div>
-        <div class="live-pill"><i></i><span id="systemStatus">SISTEM SIAP</span></div>
+        <div class="topbar-right">
+          <div class="live-pill"><i class="pulse"></i><span id="systemStatus">SISTEM SIAP</span></div>
+        </div>
       </header>
 
       <main>
+        <!-- ── INTRO ────────────────────────────────────────── -->
         <section class="intro">
           <div>
-            <p class="eyebrow">VISUALISASI INDUSTRI · THREE.JS</p>
-            <h1>Penyortiran jeruk,<br><em>lebih cerdas.</em></h1>
-            <p class="subtitle">Jeruk bergerak di conveyor, diklasifikasikan berdasarkan jenis, lalu dipisahkan lagi berdasarkan warna kulitnya.</p>
+            <p class="eyebrow">VISUALISASI INDUSTRI · THREE.JS + CLOUDFLARE WORKERS</p>
+            <h1>Klasifikasi jeruk,<br><em>berbasis cloud.</em></h1>
+            <p class="subtitle">
+              Setiap jeruk melewati sensor, RGB-nya dikirim ke cloud function,
+              dan mesin memilah berdasarkan respons. Bandingkan latensi cloud vs edge.
+            </p>
           </div>
-          <div class="intro-note"><span>DATA SOURCE</span><strong id="datasetName">oranges.csv</strong><small>Warna dan kategori dibaca dari dataset</small></div>
+          <div class="intro-note">
+            <span>ENDPOINT</span>
+            <strong id="workerUrl" style="font-size:11px;word-break:break-all">—</strong>
+            <small>Cloudflare Worker · FaaS</small>
+          </div>
         </section>
 
+        <!-- ── STAT CARDS ──────────────────────────────────── -->
         <section class="stats">
-          <article class="stat-card"><span>Total tersortir</span><strong id="totalCount">0</strong><small>buah jeruk</small></article>
-          <article class="stat-card"><span>Mentah</span><strong id="rawCount">0</strong><small>buah</small></article>
-          <article class="stat-card"><span>Setengah matang</span><strong id="halfCount">0</strong><small>buah</small></article>
-          <article class="stat-card"><span>Matang</span><strong id="ripeCount">0</strong><small>buah</small></article>
+          <article class="stat-card">
+            <span>Total tersortir</span>
+            <strong id="totalCount">0</strong>
+            <small>buah jeruk</small>
+          </article>
+          <article class="stat-card">
+            <span>Mentah <i class="dot green"></i></span>
+            <strong id="unripeCount">0</strong>
+            <small>buah</small>
+          </article>
+          <article class="stat-card">
+            <span>Setengah matang <i class="dot yellow"></i></span>
+            <strong id="halfCount">0</strong>
+            <small>buah</small>
+          </article>
+          <article class="stat-card">
+            <span>Matang <i class="dot orange-dot"></i></span>
+            <strong id="ripeCount">0</strong>
+            <small>buah</small>
+          </article>
         </section>
 
+        <!-- ── WORKSPACE ───────────────────────────────────── -->
         <section class="workspace">
+
+          <!-- 3-D SCENE -->
           <div class="scene-panel">
             <div class="panel-heading">
-              <div><p class="eyebrow">LIVE SIMULATION</p><h2>Mesin penyortir 3D</h2></div>
-              <div class="scene-legend"><span><i class="dot green"></i>Mentah</span><span><i class="dot yellow"></i>Setengah matang</span><span><i class="dot orange"></i>Matang</span></div>
+              <div>
+                <p class="eyebrow">LIVE SIMULATION</p>
+                <h2>Mesin penyortir 3D</h2>
+              </div>
+              <div class="scene-legend">
+                <span><i class="dot green"></i>Mentah</span>
+                <span><i class="dot yellow"></i>Setengah matang</span>
+                <span><i class="dot orange-dot"></i>Matang</span>
+              </div>
             </div>
             <div id="scene" aria-label="Visualisasi 3D conveyor penyortir jeruk"></div>
-            <div class="scene-footer"><span><i class="pulse"></i> Visualisasi berjalan di browser</span><span id="progressText">0 / 0 data diproses</span></div>
+            <div class="scene-footer">
+              <span><i class="pulse"></i> Three.js · WebGL</span>
+              <span id="progressText">0 buah diproses</span>
+            </div>
           </div>
 
+          <!-- CONTROL PANEL -->
           <aside class="control-panel">
             <p class="eyebrow">CONTROL CENTER</p>
             <h2>Kontrol mesin</h2>
+
             <div class="button-row">
               <button class="btn primary" id="startBtn">▶ Mulai</button>
               <button class="btn secondary" id="pauseBtn" disabled>Ⅱ Jeda</button>
               <button class="btn ghost" id="resetBtn">↻ Reset</button>
             </div>
+
             <div class="control-divider"></div>
+
+            <!-- Mode toggle -->
+            <div class="mode-toggle-wrap">
+              <span class="mode-label">Mode klasifikasi</span>
+              <div class="mode-toggle" id="modeToggle" title="Klik untuk ganti mode">
+                <span class="mode-opt" id="modeCloud">☁ Cloud</span>
+                <span class="mode-opt" id="modeEdge">⚡ Edge</span>
+                <div class="mode-slider" id="modeSlider"></div>
+              </div>
+            </div>
+
+            <!-- Worker URL config -->
+            <div class="setting" id="urlSetting">
+              <label for="workerUrlInput">Worker URL <b id="urlStatus">—</b></label>
+              <input id="workerUrlInput" type="url"
+                placeholder="https://orangesort-classifier.workers.dev"
+                style="width:100%;margin-top:8px;background:#1b2e24;border:1px solid var(--line);border-radius:7px;padding:7px 10px;color:#e9f0eb;font-size:11px;" />
+              <button class="btn secondary" id="saveUrlBtn" style="margin-top:8px;width:100%">Simpan & Tes</button>
+            </div>
+
+            <div class="control-divider"></div>
+
             <div class="setting">
               <label for="speedRange">Kecepatan conveyor <b id="speedValue">1.0×</b></label>
-              <input id="speedRange" type="range" min="0.5" max="2.5" step="0.1" value="1" />
+              <input id="speedRange" type="range" min="0.5" max="3" step="0.1" value="1" />
             </div>
             <div class="setting">
               <label for="intervalRange">Jarak antar jeruk <b id="intervalValue">1.5 dtk</b></label>
-              <input id="intervalRange" type="range" min="0.6" max="3" step="0.1" value="1.5" />
+              <input id="intervalRange" type="range" min="0.4" max="3" step="0.1" value="1.5" />
             </div>
+
             <div class="control-divider"></div>
-            <div class="machine-status"><span>Status conveyor</span><b id="conveyorStatus">Berhenti</b></div>
-            <div class="machine-status"><span>Data berikutnya</span><b id="nextOrange">—</b></div>
-            <div class="machine-status"><span>Data tersedia</span><b id="dataAvailable">0 baris</b></div>
-            <div class="tip">💡 <span>Urutan proses: deteksi dataset → sortir jenis → sortir warna → masuk ke wadah.</span></div>
+
+            <div class="machine-status"><span>Status</span><b id="conveyorStatus">Berhenti</b></div>
+            <div class="machine-status"><span>Mode aktif</span><b id="currentMode">Edge</b></div>
+            <div class="machine-status"><span>Avg latency (cloud)</span><b id="cloudLatency">— ms</b></div>
+            <div class="machine-status"><span>Avg latency (edge)</span><b id="edgeLatency">— ms</b></div>
+
+            <div class="tip">💡 <span>Cloud mode mengirim RGB ke Cloudflare Worker. Edge menggunakan thresholds yang sama, langsung di browser — tanpa round-trip.</span></div>
           </aside>
         </section>
 
+        <!-- ── BOTTOM GRID ──────────────────────────────────── -->
         <section class="bottom-grid">
+
+          <!-- Basket summary -->
           <div class="data-panel">
-            <div class="panel-heading"><div><p class="eyebrow">SORTING RESULT</p><h2>Isi basket berdasarkan jenis & warna</h2></div><span class="tag">3 jenis × 3 warna</span></div>
-            <div class="basket-grid" id="basketGrid"></div>
+            <div class="panel-heading">
+              <div><p class="eyebrow">SORTING RESULT</p><h2>Isi bin per kategori</h2></div>
+              <span class="tag">3 bins</span>
+            </div>
+            <div class="bin-summary" id="binSummary">
+              <div class="bin-row">
+                <div class="bin-swatch" style="background:#69a95b"></div>
+                <div class="bin-info"><b>Mentah</b><small>Hijau / Hue 80–150°</small></div>
+                <strong id="binUnripe">0</strong>
+              </div>
+              <div class="bin-row">
+                <div class="bin-swatch" style="background:#e4c94f"></div>
+                <div class="bin-info"><b>Setengah Matang</b><small>Kuning / Hue 40–79°</small></div>
+                <strong id="binHalf">0</strong>
+              </div>
+              <div class="bin-row">
+                <div class="bin-swatch" style="background:#f28a32"></div>
+                <div class="bin-info"><b>Matang</b><small>Oranye / Hue 10–39°</small></div>
+                <strong id="binRipe">0</strong>
+              </div>
+            </div>
+
+            <!-- Latency table -->
+            <div class="panel-heading" style="padding-top:14px">
+              <div><p class="eyebrow">LATENCY COMPARISON</p><h2>Cloud vs Edge</h2></div>
+            </div>
+            <div style="padding:0 17px 10px">
+              <table class="latency-table">
+                <thead><tr><th>Mode</th><th>Requests</th><th>Avg (ms)</th><th>Min</th><th>Max</th></tr></thead>
+                <tbody>
+                  <tr>
+                    <td>☁ Cloud</td>
+                    <td id="ltCloudReq">0</td>
+                    <td id="ltCloudAvg">—</td>
+                    <td id="ltCloudMin">—</td>
+                    <td id="ltCloudMax">—</td>
+                  </tr>
+                  <tr>
+                    <td>⚡ Edge</td>
+                    <td id="ltEdgeReq">0</td>
+                    <td id="ltEdgeAvg">—</td>
+                    <td id="ltEdgeMin">—</td>
+                    <td id="ltEdgeMax">—</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
           </div>
-          <div class="data-panel recent-panel">
-            <div class="panel-heading"><div><p class="eyebrow">ACTIVITY LOG</p><h2>Riwayat sortir</h2></div><span class="tag" id="logCount">0 aktivitas</span></div>
-            <div class="table-wrap"><table><thead><tr><th>ID</th><th>Jenis</th><th>Warna</th><th>RGB</th></tr></thead><tbody id="activityBody"><tr><td colspan="4" class="empty">Belum ada jeruk yang disortir.</td></tr></tbody></table></div>
+
+          <!-- Activity log + Image classifier -->
+          <div class="data-panel">
+            <div class="panel-heading">
+              <div><p class="eyebrow">ACTIVITY LOG</p><h2>Riwayat sortir</h2></div>
+              <span class="tag" id="logCount">0 aktivitas</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>#</th><th>RGB</th><th>Hue°</th><th>Grade</th><th>Latency</th></tr></thead>
+                <tbody id="activityBody">
+                  <tr><td colspan="5" class="empty">Belum ada jeruk yang disortir.</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <!-- Image classifier -->
+            <div class="panel-heading" style="padding-top:14px">
+              <div><p class="eyebrow">IMAGE PIPELINE</p><h2>Klasifikasi dari foto</h2></div>
+            </div>
+            <div class="image-upload-area" id="imageUploadArea">
+              <div class="image-drop-zone" id="imageDropZone">
+                <span>🖼 Drag & drop foto jeruk, atau</span>
+                <label class="btn secondary" style="cursor:pointer;margin-top:8px;display:inline-block">
+                  Pilih Gambar
+                  <input type="file" id="imageFileInput" accept="image/*" style="display:none" />
+                </label>
+              </div>
+              <div id="imageResult" class="image-result hidden">
+                <img id="imagePreview" alt="preview" />
+                <div class="image-result-info">
+                  <div class="image-swatch" id="imageSwatch"></div>
+                  <div>
+                    <b id="imageGrade">—</b>
+                    <small id="imageDetails">—</small>
+                    <small id="imageLatencyInfo">—</small>
+                  </div>
+                  <button class="btn primary" id="spawnFromImage" style="margin-left:auto">+ Spawn</button>
+                </div>
+              </div>
+            </div>
           </div>
+
         </section>
-        <footer>OrangeSort 3D · Demo visualisasi berbasis dataset · Three.js</footer>
+
+        <footer>OrangeSort 3D · Cloud Computing Assignment · Cloudflare Workers + Three.js</footer>
       </main>
     </div>
+
     <script type="module" src="/src/main.js"></script>
   </body>
 </html>
