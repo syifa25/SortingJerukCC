@@ -180,15 +180,20 @@ function rgbToThreeColor(r, g, b) {
 
 // ─── Three.js scene ───────────────────────────────────────────────────────────
 
+// Animated scanner uniforms
+let scannerGlowMesh = null;
+let scannerPulseT = 0;
+
 function initThree() {
   scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x14221d);
-  scene.fog = new THREE.Fog(0x14221d, 18, 36);
+  scene.background = new THREE.Color(0x0e1c17);
+  scene.fog = new THREE.FogExp2(0x0e1c17, 0.045);
 
   const sceneEl = $('scene');
-  camera = new THREE.PerspectiveCamera(38, sceneEl.clientWidth / sceneEl.clientHeight, 0.1, 100);
-  camera.position.set(9, 10, 14);
-  camera.lookAt(0, 0, 0);
+  camera = new THREE.PerspectiveCamera(42, sceneEl.clientWidth / sceneEl.clientHeight, 0.1, 100);
+  // Lower, closer, more cinematic — looking across the belt, not down at it
+  camera.position.set(2, 5.5, 13);
+  camera.lookAt(1, 0.8, 0);
 
   renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -197,30 +202,58 @@ function initThree() {
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.25;
+  renderer.toneMappingExposure = 1.4;
   sceneEl.appendChild(renderer.domElement);
 
   clock = new THREE.Clock();
 
-  // Lighting
-  scene.add(new THREE.HemisphereLight(0xccebd8, 0x25342d, 2.0));
-  const keyLight = new THREE.DirectionalLight(0xfff1d8, 3.2);
-  keyLight.position.set(4, 10, 7);
+  // ── Lighting ──
+  // Warm key from upper-front-right
+  const keyLight = new THREE.DirectionalLight(0xfff4e0, 4.0);
+  keyLight.position.set(6, 12, 8);
   keyLight.castShadow = true;
+  keyLight.shadow.mapSize.set(2048, 2048);
+  keyLight.shadow.camera.near = 1;
+  keyLight.shadow.camera.far = 40;
+  keyLight.shadow.camera.left = -14;
+  keyLight.shadow.camera.right = 14;
+  keyLight.shadow.camera.top = 10;
+  keyLight.shadow.camera.bottom = -10;
+  keyLight.shadow.bias = -0.001;
   scene.add(keyLight);
-  const rim = new THREE.PointLight(0x9cdb9d, 35, 18);
-  rim.position.set(-7, 5, -4);
-  scene.add(rim);
 
-  // Floor
+  // Cool fill from left
+  const fillLight = new THREE.DirectionalLight(0x9fd4c8, 1.2);
+  fillLight.position.set(-8, 4, 2);
+  scene.add(fillLight);
+
+  // Soft ambient
+  scene.add(new THREE.HemisphereLight(0xb8d4c0, 0x1a2e22, 1.5));
+
+  // Green rim accent behind belt
+  const rimLight = new THREE.PointLight(0x4dff88, 20, 14);
+  rimLight.position.set(-8, 3, -3);
+  scene.add(rimLight);
+
+  // Orange warm accent near bins
+  const binLight = new THREE.PointLight(0xff8c30, 18, 12);
+  binLight.position.set(9, 4, 0);
+  scene.add(binLight);
+
+  // ── Floor with grid ──
   const floor = new THREE.Mesh(
-    new THREE.PlaneGeometry(200, 200),
-    new THREE.MeshStandardMaterial({ color: 0x17251f, roughness: 0.9 })
+    new THREE.PlaneGeometry(60, 60),
+    new THREE.MeshStandardMaterial({ color: 0x111e18, roughness: 0.95, metalness: 0.0 })
   );
   floor.rotation.x = -Math.PI / 2;
-  floor.position.y = -0.5;
+  floor.position.y = -0.52;
   floor.receiveShadow = true;
   scene.add(floor);
+
+  // Grid overlay
+  const grid = new THREE.GridHelper(60, 60, 0x1e3028, 0x1a2920);
+  grid.position.y = -0.50;
+  scene.add(grid);
 
   buildScene();
   window.addEventListener('resize', onResize);
@@ -231,8 +264,8 @@ function mat(color, roughness = 0.65, metalness = 0) {
   return new THREE.MeshStandardMaterial({ color, roughness, metalness });
 }
 
-function box(w, h, d, color, x, y, z, parent = scene, metalness = 0) {
-  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat(color, 0.55, metalness));
+function box(w, h, d, color, x, y, z, parent = scene, metalness = 0, roughness = 0.55) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat(color, roughness, metalness));
   m.position.set(x, y, z);
   m.castShadow = true;
   m.receiveShadow = true;
@@ -241,123 +274,219 @@ function box(w, h, d, color, x, y, z, parent = scene, metalness = 0) {
 }
 
 function buildScene() {
-  // ── Conveyor belt ──
-  const belt = box(14, 0.28, 2.2, 0x26342e, 0, 0.55, 0, scene, 0.25);
+  // ════════════════════════════════════════════
+  //  MAIN CONVEYOR BELT  (x: -6.5 → +3.5, z: 0)
+  // ════════════════════════════════════════════
+  const BELT_Y = 0.55;
+  const BELT_H = 0.30;
 
-  // Belt surface
-  box(13.8, 0.08, 1.95, 0x111a16, 0, 0.72, 0);
+  // Structural body
+  box(10.2, BELT_H, 2.4, 0x1e2e28, -1.5, BELT_Y, 0, scene, 0.3, 0.6);
+  // Dark rubber surface
+  box(9.9, 0.07, 2.1, 0x0d1512, -1.5, BELT_Y + BELT_H / 2 + 0.035, 0);
+  // Belt lane markings (subtle lighter stripes)
+  for (let x = BELT_START_X + 1; x < BELT_END_X - 2; x += 1.8) {
+    box(0.04, 0.02, 2.0, 0x2a3e34, x, BELT_Y + BELT_H / 2 + 0.07, 0);
+  }
 
   // Rollers
-  for (let x = BELT_START_X + 0.3; x <= BELT_END_X - 0.3; x += 0.55) {
+  for (let x = BELT_START_X + 0.3; x <= 3.2; x += 0.52) {
     const roller = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.09, 0.09, 2.12, 12),
-      mat(0x718078, 0.7, 0.55)
+      new THREE.CylinderGeometry(0.10, 0.10, 2.22, 14),
+      mat(0x5a7068, 0.5, 0.65)
     );
     roller.rotation.x = Math.PI / 2;
-    roller.position.set(x, 0.56, 0);
+    roller.position.set(x, BELT_Y, 0);
+    roller.castShadow = true;
     scene.add(roller);
   }
 
-  // Side rails
-  for (const z of [-1.12, 1.12]) box(14, 0.28, 0.12, 0x718b79, 0, 0.82, z, scene, 0.25);
-
-  // Legs
-  for (const x of [-5.5, -2, 1, 4.5]) {
-    for (const z of [-0.85, 0.85]) box(0.16, 0.75, 0.16, 0x50665a, x, 0.08, z, scene, 0.4);
+  // Side guard rails (taller, more visible)
+  for (const z of [-1.22, 1.22]) {
+    box(10.2, 0.45, 0.14, 0x4a6358, -1.5, BELT_Y + 0.22, z, scene, 0.4, 0.5);
   }
 
-  // ── Scanner arch ──
-  box(0.18, 1.55, 0.18, 0x8ba594, SENSOR_X, 1.65, -0.82, scene, 0.5);
-  box(0.18, 1.55, 0.18, 0x8ba594, SENSOR_X, 1.65,  0.82, scene, 0.5);
-  box(0.18, 0.18, 1.82, 0xb7ed73, SENSOR_X, 2.42, 0, scene, 0.25);
+  // Support legs
+  for (const x of [-5.5, -3.0, -0.5, 2.0]) {
+    for (const z of [-0.9, 0.9]) {
+      box(0.18, 0.72, 0.18, 0x3a5248, x, BELT_Y - BELT_H / 2 - 0.36, z, scene, 0.5);
+    }
+  }
+  // Leg cross-braces
+  for (const x of [-5.5, -3.0, -0.5, 2.0]) {
+    box(0.14, 0.10, 2.0, 0x334840, x, BELT_Y - BELT_H / 2 - 0.1, 0, scene, 0.4);
+  }
 
-  // Scanner glow plate
-  const scannerMat = new THREE.MeshBasicMaterial({ color: 0x8dff8b });
-  const scannerMesh = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.05, 0.5), scannerMat);
-  scannerMesh.position.set(SENSOR_X, 2.32, 0);
-  scene.add(scannerMesh);
+  // ════════════════════════════════════════════
+  //  SCANNER ARCH  (at x = SENSOR_X)
+  // ════════════════════════════════════════════
+  const archH = 1.8, archW = 0.22;
+  const archMat = mat(0x6fa898, 0.4, 0.6);
 
-  // Label: SENSOR
-  addLabel('SENSOR / INPUT', -4, 2.6, 0, 0xb7ed73);
-  addLabel('DETEKSI RGB', SENSOR_X, 2.8, 0, 0xb7ed73);
-  addLabel('BIN OUTPUT', 5.2, 2.6, 0, 0xb7ed73);
+  const leftPost = new THREE.Mesh(new THREE.BoxGeometry(archW, archH, archW), archMat);
+  leftPost.position.set(SENSOR_X, BELT_Y + archH / 2, -1.22);
+  leftPost.castShadow = true;
+  scene.add(leftPost);
 
-  // ── Exit lanes ──
-  for (const z of [BIN_Z.unripe, BIN_Z.half_ripe, BIN_Z.ripe]) {
-    box(2.9, 0.22, 1.5, 0x293b32, 5, 0.55, z, scene, 0.2);
-    box(2.75, 0.06, 1.3, 0x101915, 5, 0.69, z);
-    for (let x = 3.6; x <= 6.4; x += 0.5) {
-      const roller = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.07, 0.07, 1.38, 10),
-        mat(0x718078, 0.7, 0.4)
-      );
-      roller.rotation.x = Math.PI / 2;
-      roller.position.set(x, 0.55, z);
-      scene.add(roller);
+  const rightPost = new THREE.Mesh(new THREE.BoxGeometry(archW, archH, archW), archMat);
+  rightPost.position.set(SENSOR_X, BELT_Y + archH / 2, 1.22);
+  rightPost.castShadow = true;
+  scene.add(rightPost);
+
+  const crossbar = new THREE.Mesh(new THREE.BoxGeometry(archW, archW, 2.6), archMat);
+  crossbar.position.set(SENSOR_X, BELT_Y + archH + archW / 2, 0);
+  crossbar.castShadow = true;
+  scene.add(crossbar);
+
+  // Glowing sensor bar underneath crossbar
+  const glowMat = new THREE.MeshBasicMaterial({ color: 0x00ff88 });
+  scannerGlowMesh = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.06, 2.1), glowMat);
+  scannerGlowMesh.position.set(SENSOR_X, BELT_Y + archH - 0.04, 0);
+  scene.add(scannerGlowMesh);
+
+  // Sensor point-light for glow effect
+  const sensorLight = new THREE.PointLight(0x00ff88, 0, 5);
+  sensorLight.position.set(SENSOR_X, BELT_Y + archH, 0);
+  scene.add(sensorLight);
+  scannerGlowMesh.userData.light = sensorLight;
+
+  // ── Camera-facing labels ──
+  addLabel('INPUT', -5.2, BELT_Y + archH + 0.6, 0, 0x7ed4a0, 2.4, 0.5);
+  addLabel('RGB SENSOR', SENSOR_X, BELT_Y + archH + 1.0, 0, 0x00ff88, 2.8, 0.5);
+
+  // ════════════════════════════════════════════
+  //  SORTING TABLE  (x: 3.5 → 9.5, z: -4 → +4)
+  //  One wide platform the belt feeds into
+  // ════════════════════════════════════════════
+  const TABLE_X = 6.5;
+  const TABLE_W = 6.2;
+  const TABLE_D = 9.6;
+  const TABLE_Y = BELT_Y - 0.08; // slightly lower than belt
+
+  // Table top surface
+  box(TABLE_W, 0.22, TABLE_D, 0x1a2d24, TABLE_X, TABLE_Y, 0, scene, 0.3, 0.7);
+  // Table edge highlight
+  box(TABLE_W, 0.06, TABLE_D + 0.1, 0x3a5c4a, TABLE_X, TABLE_Y + 0.14, 0, scene, 0.2, 0.4);
+
+  // Table legs
+  for (const x of [TABLE_X - TABLE_W / 2 + 0.3, TABLE_X + TABLE_W / 2 - 0.3]) {
+    for (const z of [-TABLE_D / 2 + 0.4, 0, TABLE_D / 2 - 0.4]) {
+      box(0.2, 0.75, 0.2, 0x2e4438, x, TABLE_Y - 0.49, z, scene, 0.5);
     }
   }
 
-  // Guide dividers
-  for (const z of [-5.5, -1.8, 1.8, 5.5]) {
-    box(3.2, 0.3, 0.1, 0x6d8275, 5, 0.75, z, scene, 0.25);
+  // ── Transition ramp belt → table ──
+  box(0.5, 0.18, 2.1, 0x243d2f, 3.6, BELT_Y + 0.03, 0, scene, 0.3, 0.7);
+
+  // ── Lane dividers on the table ──
+  // 3 lanes: z ≈ -3.2, 0, +3.2
+  for (const z of [-1.6, 1.6]) {
+    box(TABLE_W, 0.3, 0.12, 0x2d4a3c, TABLE_X, TABLE_Y + 0.26, z, scene, 0.3, 0.5);
   }
+
+  // ── Grade labels above each lane ──
+  addLabel('MENTAH', TABLE_X - 0.5, TABLE_Y + 1.5, BIN_Z.unripe,    0x69a95b, 3.0, 0.55);
+  addLabel('½ MATANG', TABLE_X - 0.5, TABLE_Y + 1.5, BIN_Z.half_ripe, 0xe4c94f, 3.2, 0.55);
+  addLabel('MATANG',  TABLE_X - 0.5, TABLE_Y + 1.5, BIN_Z.ripe,     0xf28a32, 3.0, 0.55);
 
   // ── Bins ──
-  buildBins();
+  buildBins(TABLE_X, TABLE_Y);
 }
 
-function buildBins() {
+function buildBins(tableX, tableY) {
   const entries = [
-    { grade: 'unripe',    color: GRADE_COLOR.unripe,    z: BIN_Z.unripe },
-    { grade: 'half_ripe', color: GRADE_COLOR.half_ripe, z: BIN_Z.half_ripe },
-    { grade: 'ripe',      color: GRADE_COLOR.ripe,      z: BIN_Z.ripe },
+    { grade: 'unripe',    color: GRADE_COLOR.unripe,    z: BIN_Z.unripe,    hexStr: '#69a95b' },
+    { grade: 'half_ripe', color: GRADE_COLOR.half_ripe, z: BIN_Z.half_ripe, hexStr: '#e4c94f' },
+    { grade: 'ripe',      color: GRADE_COLOR.ripe,      z: BIN_Z.ripe,      hexStr: '#f28a32' },
   ];
-  for (const { color, z } of entries) {
+
+  for (const { color, z, hexStr } of entries) {
     const g = new THREE.Group();
-    g.position.set(7.1, 0.78, z);
+    // Bins sit at the far end of the table
+    g.position.set(tableX + 1.8, tableY + 0.11, z);
     scene.add(g);
-    const w = 1.1, h = 0.7, d = 1.0, wall = 0.08;
-    // Floor
-    box(w, h * 0.12, d, 0x6c8a73, 0, -h * 0.44, 0, g);
-    // Walls
-    box(wall, h, d, 0x53735c, -w / 2 + wall / 2, 0, 0, g);
-    box(wall, h, d, 0x53735c,  w / 2 - wall / 2, 0, 0, g);
-    box(w, wall, d, 0x53735c, 0, 0, -d / 2 + wall / 2, g);
-    box(w, wall, d, 0x53735c, 0, 0,  d / 2 - wall / 2, g);
-    // Color marker
-    const marker = new THREE.Mesh(
-      new THREE.CircleGeometry(0.15, 20),
+
+    const W = 1.5, H = 0.9, D = 2.8, WALL = 0.09;
+    const bodyColor = 0x243830;
+    const rimColor  = 0x3a5a48;
+
+    // Bottom
+    box(W, 0.10, D, bodyColor, 0, -H / 2 + 0.05, 0, g, 0.3);
+    // Back wall
+    box(W, H, WALL, rimColor,  0, 0, -D / 2 + WALL / 2, g, 0.3, 0.5);
+    // Left wall
+    box(WALL, H, D, rimColor, -W / 2 + WALL / 2, 0, 0, g, 0.3, 0.5);
+    // Right wall
+    box(WALL, H, D, rimColor,  W / 2 - WALL / 2, 0, 0, g, 0.3, 0.5);
+    // Front wall (shorter — open top view)
+    box(W, H * 0.6, WALL, rimColor, 0, -H * 0.2, D / 2 - WALL / 2, g, 0.3, 0.5);
+
+    // Colored inner floor
+    const innerFloor = new THREE.Mesh(
+      new THREE.PlaneGeometry(W - WALL * 2 - 0.1, D - WALL * 2 - 0.1),
+      new THREE.MeshStandardMaterial({ color, roughness: 0.8, metalness: 0 })
+    );
+    innerFloor.rotation.x = -Math.PI / 2;
+    innerFloor.position.set(0, -H / 2 + 0.11, 0);
+    g.add(innerFloor);
+
+    // Color stripe on front exterior
+    const stripe = new THREE.Mesh(
+      new THREE.BoxGeometry(W, H * 0.18, 0.06),
       new THREE.MeshBasicMaterial({ color })
     );
-    marker.rotation.x = -Math.PI / 2;
-    marker.position.set(0, -h / 2 + 0.08, 0);
-    g.add(marker);
-    // Front label strip
-    const strip = new THREE.Mesh(
-      new THREE.BoxGeometry(0.8, 0.07, 0.06),
+    stripe.position.set(0, H * 0.1, D / 2 + 0.04);
+    g.add(stripe);
+
+    // Emissive glow dot above bin
+    const dot = new THREE.Mesh(
+      new THREE.SphereGeometry(0.08, 10, 10),
       new THREE.MeshBasicMaterial({ color })
     );
-    strip.position.set(0, 0.22, d / 2 + 0.04);
-    g.add(strip);
+    dot.position.set(0, H / 2 + 0.25, 0);
+    g.add(dot);
+
+    // Small point light inside bin matching its color
+    const binGlow = new THREE.PointLight(color, 3, 3.5);
+    binGlow.position.set(0, 0, 0);
+    g.add(binGlow);
   }
 }
 
-function addLabel(text, x, y, z, color) {
+function addLabel(text, x, y, z, color, planeW = 3.2, planeH = 0.55) {
   const canvas = document.createElement('canvas');
   canvas.width = 512; canvas.height = 96;
   const ctx = canvas.getContext('2d');
+  // Subtle background pill
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  const r = 18;
+  ctx.beginPath();
+  ctx.moveTo(r, 0); ctx.lineTo(512 - r, 0);
+  ctx.quadraticCurveTo(512, 0, 512, r);
+  ctx.lineTo(512, 96 - r);
+  ctx.quadraticCurveTo(512, 96, 512 - r, 96);
+  ctx.lineTo(r, 96);
+  ctx.quadraticCurveTo(0, 96, 0, 96 - r);
+  ctx.lineTo(0, r);
+  ctx.quadraticCurveTo(0, 0, r, 0);
+  ctx.closePath();
+  ctx.fill();
+  // Text
   ctx.fillStyle = '#' + color.toString(16).padStart(6, '0');
-  ctx.font = 'bold 36px Arial';
+  ctx.font = 'bold 38px Arial';
   ctx.textAlign = 'center';
-  ctx.fillText(text, 256, 60);
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, 256, 50);
   const tex = new THREE.CanvasTexture(canvas);
   const mesh = new THREE.Mesh(
-    new THREE.PlaneGeometry(3.2, 0.6),
-    new THREE.MeshBasicMaterial({ map: tex, transparent: true, side: THREE.DoubleSide })
+    new THREE.PlaneGeometry(planeW, planeH),
+    new THREE.MeshBasicMaterial({ map: tex, transparent: true, side: THREE.DoubleSide, depthWrite: false })
   );
   mesh.position.set(x, y, z);
-  mesh.rotation.y = -0.25;
+  // Always face camera (billboard) — approximate by zeroing Y rotation
+  mesh.rotation.y = 0;
   scene.add(mesh);
+  return mesh;
 }
 
 // ─── Orange lifecycle ─────────────────────────────────────────────────────────
@@ -453,7 +582,8 @@ function updateOranges(dt) {
       if (o.classified && o.group.position.x >= SENSOR_X + 0.6) {
         const targetZ = BIN_Z[o.grade];
         o.from = o.group.position.clone();
-        o.to   = new THREE.Vector3(7.1, 0.92, targetZ);
+        // Land in the bin on the sorting table (table center x=6.5, bin offset +1.8 → 8.3)
+        o.to   = new THREE.Vector3(8.3, 0.55, targetZ);
         o.t    = 0;
         o.duration = 1.4;
         o.phase = 'sort';
@@ -546,6 +676,23 @@ function animate() {
         spawnOrange();
       }
       lastSpawnTime = elapsed;
+    }
+  }
+
+  // Scanner glow pulse
+  if (scannerGlowMesh) {
+    scannerPulseT += dt * 2.5;
+    const pulse = 0.55 + 0.45 * Math.sin(scannerPulseT);
+    // Check if any orange is near the sensor
+    const nearSensor = activeOranges.some(
+      o => o.phase === 'travel' && Math.abs(o.group.position.x - SENSOR_X) < 1.2
+    );
+    const intensity = nearSensor ? 1.0 : pulse * 0.5;
+    scannerGlowMesh.material.color.setHex(
+      nearSensor ? 0x00ffaa : (pulse > 0.7 ? 0x00ff88 : 0x007744)
+    );
+    if (scannerGlowMesh.userData.light) {
+      scannerGlowMesh.userData.light.intensity = nearSensor ? 8 : intensity * 2;
     }
   }
 
