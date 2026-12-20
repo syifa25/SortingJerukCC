@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#101a18" />
+    <title>OrangeSort 3D — Penyortir Jeruk</title>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-mark">🍊</div>
+          <div><strong>OrangeSort <span>3D</span></strong><small>SIMULASI PENYORTIR JERUK OTOMATIS</small></div>
+        </div>
+        <div class="live-pill"><i></i><span id="systemStatus">SISTEM SIAP</span></div>
+      </header>
+
+      <main>
+        <section class="intro">
+          <div>
+            <p class="eyebrow">VISUALISASI INDUSTRI · THREE.JS</p>
+            <h1>Penyortiran jeruk,<br><em>lebih cerdas.</em></h1>
+            <p class="subtitle">Jeruk bergerak di conveyor, diklasifikasikan berdasarkan jenis, lalu dipisahkan lagi berdasarkan warna kulitnya.</p>
+          </div>
+          <div class="intro-note"><span>DATA SOURCE</span><strong id="datasetName">oranges.csv</strong><small>Warna dan kategori dibaca dari dataset</small></div>
+        </section>
+
+        <section class="stats">
+          <article class="stat-card"><span>Total tersortir</span><strong id="totalCount">0</strong><small>buah jeruk</small></article>
+          <article class="stat-card"><span>Mentah</span><strong id="rawCount">0</strong><small>buah</small></article>
+          <article class="stat-card"><span>Setengah matang</span><strong id="halfCount">0</strong><small>buah</small></article>
+          <article class="stat-card"><span>Matang</span><strong id="ripeCount">0</strong><small>buah</small></article>
+        </section>
+
+        <section class="workspace">
+          <div class="scene-panel">
+            <div class="panel-heading">
+              <div><p class="eyebrow">LIVE SIMULATION</p><h2>Mesin penyortir 3D</h2></div>
+              <div class="scene-legend"><span><i class="dot green"></i>Mentah</span><span><i class="dot yellow"></i>Setengah matang</span><span><i class="dot orange"></i>Matang</span></div>
+            </div>
+            <div id="scene" aria-label="Visualisasi 3D conveyor penyortir jeruk"></div>
+            <div class="scene-footer"><span><i class="pulse"></i> Visualisasi berjalan di browser</span><span id="progressText">0 / 0 data diproses</span></div>
+          </div>
+
+          <aside class="control-panel">
+            <p class="eyebrow">CONTROL CENTER</p>
+            <h2>Kontrol mesin</h2>
+            <div class="button-row">
+              <button class="btn primary" id="startBtn">▶ Mulai</button>
+              <button class="btn secondary" id="pauseBtn" disabled>Ⅱ Jeda</button>
+              <button class="btn ghost" id="resetBtn">↻ Reset</button>
+            </div>
+            <div class="control-divider"></div>
+            <div class="setting">
+              <label for="speedRange">Kecepatan conveyor <b id="speedValue">1.0×</b></label>
+              <input id="speedRange" type="range" min="0.5" max="2.5" step="0.1" value="1" />
+            </div>
+            <div class="setting">
+              <label for="intervalRange">Jarak antar jeruk <b id="intervalValue">1.5 dtk</b></label>
+              <input id="intervalRange" type="range" min="0.6" max="3" step="0.1" value="1.5" />
+            </div>
+            <div class="control-divider"></div>
+            <div class="machine-status"><span>Status conveyor</span><b id="conveyorStatus">Berhenti</b></div>
+            <div class="machine-status"><span>Data berikutnya</span><b id="nextOrange">—</b></div>
+            <div class="machine-status"><span>Data tersedia</span><b id="dataAvailable">0 baris</b></div>
+            <div class="tip">💡 <span>Urutan proses: deteksi dataset → sortir jenis → sortir warna → masuk ke wadah.</span></div>
+          </aside>
+        </section>
+
+        <section class="bottom-grid">
+          <div class="data-panel">
+            <div class="panel-heading"><div><p class="eyebrow">SORTING RESULT</p><h2>Isi basket berdasarkan jenis & warna</h2></div><span class="tag">3 jenis × 3 warna</span></div>
+            <div class="basket-grid" id="basketGrid"></div>
+          </div>
+          <div class="data-panel recent-panel">
+            <div class="panel-heading"><div><p class="eyebrow">ACTIVITY LOG</p><h2>Riwayat sortir</h2></div><span class="tag" id="logCount">0 aktivitas</span></div>
+            <div class="table-wrap"><table><thead><tr><th>ID</th><th>Jenis</th><th>Warna</th><th>RGB</th></tr></thead><tbody id="activityBody"><tr><td colspan="4" class="empty">Belum ada jeruk yang disortir.</td></tr></tbody></table></div>
+          </div>
+        </section>
+        <footer>OrangeSort 3D · Demo visualisasi berbasis dataset · Three.js</footer>
+      </main>
+    </div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
